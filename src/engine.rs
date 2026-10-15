@@ -110,11 +110,14 @@ fn execute(invocation: Invocation<'_>, cancel: &AtomicBool) -> ProcessResult {
 }
 
 fn instrumentation_arguments(language: Language) -> Vec<String> {
-    let (language, standard) = match language {
-        Language::C => ("c", "c11"),
-        Language::Cpp => ("c++", "c++17"),
+    let (driver, language, standard) = match language {
+        Language::C => ("gcc", "c", "c11"),
+        Language::Cpp => ("g++", "c++", "c++17"),
     };
     vec![
+        // C++ driver mode selects both the standard library and the C++ UBSan
+        // runtime, even when the registered executable is named `clang`.
+        format!("--driver-mode={driver}"),
         "-x".into(),
         language.into(),
         format!("-std={standard}"),
@@ -143,17 +146,6 @@ fn compile_arguments(target: &Target, snapshot: &Path, program: &Path) -> Vec<St
             .iter()
             .map(|source| snapshot.join(source).to_string_lossy().into_owned()),
     );
-    if matches!(target.language, Language::Cpp) {
-        // clang, unlike clang++, does not add the C++ standard library at link time.
-        args.push(
-            if cfg!(target_os = "macos") {
-                "-lc++"
-            } else {
-                "-lstdc++"
-            }
-            .into(),
-        );
-    }
     args.push("-o".into());
     args.push(program.to_string_lossy().into_owned());
     args
@@ -175,19 +167,37 @@ impl Engine {
     }
 
     pub fn check(&self, target_id: &str, cancel: &AtomicBool) -> Result<Report> {
+        self.check_with_trace(target_id, cancel, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn check_with_trace(
+        &self,
+        target_id: &str,
+        cancel: &AtomicBool,
+        started: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<Report> {
         if !identifier(target_id) {
             return Err(
                 "target ID must use 1–64 letters, digits, dots, underscores or hyphens".into(),
             );
         }
-        self.traced_run(target_id, None, cancel)
+        self.traced_run(target_id, None, cancel, started)
     }
 
     pub fn retest(&self, report_id: &str, cancel: &AtomicBool) -> Result<Report> {
+        self.retest_with_trace(report_id, cancel, &mut |_| Ok(()))
+    }
+
+    pub(crate) fn retest_with_trace(
+        &self,
+        report_id: &str,
+        cancel: &AtomicBool,
+        started: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<Report> {
         if !valid_report_id(report_id) {
             return Err("report ID must be 32 lowercase hexadecimal characters".into());
         }
-        self.traced_run("", Some(report_id), cancel)
+        self.traced_run("", Some(report_id), cancel, started)
     }
 
     fn traced_run(
@@ -195,6 +205,7 @@ impl Engine {
         target_id: &str,
         baseline_id: Option<&str>,
         cancel: &AtomicBool,
+        started: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<Report> {
         let operation = if baseline_id.is_some() {
             Operation::Retest
@@ -203,6 +214,9 @@ impl Engine {
         };
         let mut trace = Trace::start(&self.store, operation)?;
         let result: Result<Report> = (|| {
+            // The trace is durable before a client can correlate it. Failure to
+            // announce it aborts before compiling or executing registered code.
+            started(&trace.id)?;
             let baseline = if let Some(id) = baseline_id {
                 trace.phase(Phase::Baseline, None)?;
                 Some(self.store.load(id)?)

@@ -133,6 +133,38 @@ class Interfaces(unittest.TestCase):
         session.send("ping", {}, 5)
         self.assertEqual(session.receive(5)["result"], {})
 
+    def test_trace_progress_correlates_cancelled_work_and_rejects_bad_tokens(self):
+        session = self.session()
+        session.initialize()
+        for i, token in enumerate([True, None, {}, [], "x" * 129]):
+            session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"},
+                         "_meta": {"progressToken": token}}, 30 + i)
+            self.assertEqual(session.receive(30 + i)["error"]["code"], -32602)
+        self.assertFalse(list(self.store.glob("traces/*.jsonl")))
+        self.document["targets"][0]["cases"] = [{"id": "child", "args": ["child"]}]
+        self.document["targets"][0]["limits"]["test_timeout_ms"] = 30000
+        self.save_config()
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"},
+                     "_meta": {"progressToken": "trace-review"}}, 40)
+        progress = session.received.get(timeout=10)
+        self.assertEqual(progress["method"], "notifications/progress")
+        self.assertEqual(progress["params"]["progressToken"], "trace-review")
+        trace_id = progress["params"]["_meta"]["boundscope/trace_id"]
+        self.assertRegex(trace_id, r"^[a-f0-9]{32}$")
+        self.assertTrue((self.store / "traces" / f"{trace_id}.jsonl").is_file())
+        self.assertNotIn(str(self.root), json.dumps(progress))
+        until = time.monotonic() + 20
+        while not list(self.store.glob(".work-*/case-child/descendant.pid")):
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
+        session.send("notifications/cancelled", {"requestId": 40})
+        self.assert_cancelled_report()
+        session.send("tools/call", {"name": "get_trace", "arguments": {"trace_id": trace_id}}, 41)
+        trace = session.receive(41)["result"]["structuredContent"]
+        self.assertEqual(trace["report_id"], trace_id)
+        report = json.loads((self.store / trace_id / "report.json").read_text())
+        self.assertEqual(report["execution"], "cancelled")
+
     def start_long_case(self, session):
         self.document["targets"][0]["cases"] = [{"id": "child", "args": ["child"]}]
         self.document["targets"][0]["limits"]["test_timeout_ms"] = 30000

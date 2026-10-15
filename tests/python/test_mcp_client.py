@@ -40,7 +40,11 @@ async def main():
                 targets = await session.call_tool("list_targets", {})
                 assert not targets.is_error
                 assert targets.structured_content["targets"][0]["id"] == "buffer"
-                result = await session.call_tool("run_checks", {"target": "buffer"}, read_timeout_seconds=60)
+                progress = []
+                async def on_progress(value, total, message):
+                    progress.append((value, total, message))
+                result = await session.call_tool("run_checks", {"target": "buffer"}, read_timeout_seconds=60, progress_callback=on_progress)
+                assert progress == [(0, None, "Memory check started")], progress
                 assert not result.is_error, result
                 baseline = result.structured_content
                 assert baseline["outcome"] == "findings_observed", baseline

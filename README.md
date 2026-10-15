@@ -10,7 +10,7 @@ saves the evidence, and retests fixes. Use it from a terminal or an AI agent.
 You need Rust/Cargo 1.85+ and Clang with AddressSanitizer (ASan) and
 UndefinedBehaviorSanitizer (UBSan), which detect errors while your program runs.
 Boundscope checks **C11 and C++17** programs on macOS and Linux.
-Local testing so far covers macOS arm64.
+Local tests cover macOS arm64 and Linux arm64.
 
 Build from the repository root:
 
@@ -178,6 +178,9 @@ Reconnect the client, then try:
 
 The client starts the local server and discovers its tools. It can check
 registered targets, retest fixes, and read saved reports and traces.
+
+Clients requesting progress receive the saved trace ID before execution. This
+lets integrations follow or recover a cancelled check without repeating it.
 
 ## Important limits
 

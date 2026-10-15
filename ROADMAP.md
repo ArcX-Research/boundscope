@@ -12,8 +12,10 @@
   execution traces for saved runs and failures before report creation, without
   copying sensitive test payloads into the trace.
 
-Locally verified on macOS arm64. Linux and hosted CI verification remain pending;
-this is an initial development version.
+Locally verified on macOS arm64 (Apple Clang 21) and Linux arm64 (Clang 18).
+CLI, raw MCP, and the official MCP client cover execution, traces, cancellation,
+and linked retests. C++ builds use Clang's C++ driver mode so sanitizer runtimes
+are linked correctly. Hosted CI verification remains pending.
 
 ## 2. Existing project builds
 
