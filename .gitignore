@@ -1,7 +1,45 @@
+# Build output and generated run data
 /target/
 /build/
 /local/
 /.venv/
 *.dSYM/
 __pycache__/
+*.pyc
+.pytest_cache/
+*.o
+a.out
+
+# Local state of AI agents, editors and the OS: never project configuration
+/.claude/
+/.codex/
+/.cursor/
+/.gemini/
+/.aider*
+/.idea/
+/.vscode/
+*.swp
+*~
 .DS_Store
+
+# Leftovers of manual sanitizer, fuzzer and coverage runs in the checkout.
+# Anchored to the root so deliberate fixtures under tests/ are never hidden.
+/crash-*
+/leak-*
+/timeout-*
+/oom-*
+/slow-unit-*
+/corpus/
+*.profraw
+*.profdata
+/core
+/core.[0-9]*
+
+# Secrets and signing keys never belong in the repository; tests generate
+# their own keys at run time
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
