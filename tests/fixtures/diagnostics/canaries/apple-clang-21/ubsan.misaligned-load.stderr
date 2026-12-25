@@ -1,0 +1,8 @@
+/fixture/lab/canaries/ubsan_misaligned_load.c:25:17: runtime error: load of misaligned address 0x000106cc5021 for type 'int', which requires 4 byte alignment
+0x000106cc5021: note: pointer points here
+ 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 d0 cb 06 01
+              ^ 
+    #0 0x000104914aac in main ubsan_misaligned_load.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: misaligned-pointer-use /fixture/lab/canaries/ubsan_misaligned_load.c:25:17 

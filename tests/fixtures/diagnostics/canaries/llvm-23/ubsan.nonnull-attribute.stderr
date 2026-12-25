@@ -1,0 +1,6 @@
+/fixture/lab/canaries/ubsan_nonnull_attribute.c:29:24: runtime error: null pointer passed as argument 1, which is declared to never be null
+/fixture/lab/canaries/ubsan_nonnull_attribute.c:21:16: note: nonnull attribute specified here
+    #0 0x0001003b8a18 in main ubsan_nonnull_attribute.c:29
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-null-argument /fixture/lab/canaries/ubsan_nonnull_attribute.c:29:24 

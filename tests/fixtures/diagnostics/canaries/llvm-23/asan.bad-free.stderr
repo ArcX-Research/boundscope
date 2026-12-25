@@ -1,0 +1,15 @@
+=================================================================
+==51479==ERROR: AddressSanitizer: attempting free on address which was not malloc()-ed: 0x000102050020 in thread T0
+    #0 0x000100d994fc in free+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64+0x554fc)
+    #1 0x0001008409a0 in main asan_bad_free.c:26
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+Address 0x000102050020 is located in stack of thread T0 at offset 32 in frame
+    #0 0x000100840864 in main asan_bad_free.c:21
+
+  This frame has 1 object(s):
+    [32, 48) 'frame' (line 23) <== Memory access at offset 32 is inside this variable
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: bad-free asan_bad_free.c:26 in main
+==51479==ABORTING

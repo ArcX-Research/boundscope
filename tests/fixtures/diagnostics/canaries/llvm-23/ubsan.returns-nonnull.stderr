@@ -1,0 +1,7 @@
+/fixture/lab/canaries/ubsan_returns_nonnull.c:22:5: runtime error: null pointer returned from function declared to never return null
+/fixture/lab/canaries/ubsan_returns_nonnull.c:21:16: note: returns_nonnull attribute specified here
+    #0 0x000104db4a58 in give ubsan_returns_nonnull.c:22
+    #1 0x000104db4978 in main ubsan_returns_nonnull.c:27
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-null-return /fixture/lab/canaries/ubsan_returns_nonnull.c:22:5 

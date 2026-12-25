@@ -1,0 +1,13 @@
+/fixture/lab/canaries/ubsan_vptr.cpp:36:22: runtime error: downcast of address 0x6020000000b0 which does not point to an object of type 'Square'
+0x6020000000b0: note: object is of type 'Circle'
+ 00 00 00 00  b8 80 d6 04 01 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00
+              ^~~~~~~~~~~~~~~~~~~~~~~
+              vptr for 'Circle'
+==71567==WARNING: Can't read from symbolizer at fd 3
+==71567==WARNING: atos failed to symbolize address "0x104d64b3c"
+==71567==WARNING: Can't read from symbolizer at fd 3
+==71567==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x000104d64b3c in main+0x25c (/fixture/lab/build/llvm23/canary.ubsan.vptr-O1/program:arm64+0x100000b3c)
+    #1 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: dynamic-type-mismatch /fixture/lab/canaries/ubsan_vptr.cpp:36:22 

@@ -1,0 +1,41 @@
+=================================================================
+==47390==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000102730010 at pc 0x00010272899c bp 0x00016d6d7160 sp 0x00016d6d7158
+READ of size 4 at 0x000102730010 thread T0
+    #0 0x000102728998 in load asan_global_buffer_overflow.c:24
+    #1 0x0001027288e4 in main asan_global_buffer_overflow.c:29
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x000102730010 is located 0 bytes after global variable 'table' defined in '/fixture/lab/canaries/asan_global_buffer_overflow.c' (0x000102730000) of size 16
+SUMMARY: AddressSanitizer: global-buffer-overflow asan_global_buffer_overflow.c:24 in load
+Shadow bytes around the buggy address:
+  0x00010272fd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x00010272fe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x00010272fe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x00010272ff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x00010272ff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x000102730000: 00 00[f9]f9 00 00 00 00 00 00 00 00 f9 f9 f9 f9
+  0x000102730080: f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9
+  0x000102730100: f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9
+  0x000102730180: f9 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102730200: 00 f9 f9 f9 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102730280: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==47390==ABORTING

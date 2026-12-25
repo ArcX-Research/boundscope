@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_null.c:25:17: runtime error: load of null pointer of type 'int'
+    #0 0x0001022dcaa8 in main ubsan_null.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: null-pointer-use /fixture/lab/canaries/ubsan_null.c:25:17 

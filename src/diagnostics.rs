@@ -815,16 +815,19 @@ mod tests {
         );
         assert_eq!(asan[0].kind, "heap-buffer-overflow");
         assert_eq!(asan[0].sanitizer, "AddressSanitizer");
-        assert!(asan[0].stack.is_empty() && asan[0].cwe.is_none());
+        // Without an access line the class follows from the region alone.
+        assert!(asan[0].stack.is_empty() && asan[0].access.is_none());
+        assert_eq!(asan[0].cwe, Some(122));
         let ubsan = parse_in(
             "a.c:1:2: runtime error: signed integer overflow\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior a.c:1:2",
             "/s",
             &[],
         );
         assert_eq!(ubsan[0].sanitizer, "UndefinedBehaviorSanitizer");
-        // Without report_error_type the summary names no check, so no class is claimed.
+        // Without report_error_type the summary names no check, so only the
+        // general class is claimed.
         assert_eq!(ubsan[0].kind, "undefined-behavior");
-        assert_eq!(ubsan[0].cwe, None);
+        assert_eq!(ubsan[0].cwe, Some(758));
         assert_eq!(
             ubsan[0].description.as_deref(),
             Some("signed integer overflow")
@@ -917,7 +920,7 @@ mod tests {
             let write = one(write);
             assert_eq!(
                 (write.kind.as_str(), write.cwe),
-                ("heap-buffer-overflow", Some(787))
+                ("heap-buffer-overflow", Some(122))
             );
             assert_eq!(write.access.as_ref().unwrap().kind, AccessKind::Write);
             assert_eq!(
@@ -1054,49 +1057,269 @@ mod tests {
         let double = one(fixture!("apple-clang-21-atos/double-free"));
         assert_eq!(functions(&double.stack)[0], "free");
         assert_eq!(double.location.as_ref().unwrap().line, 27);
-        // Classes are claimed only when the report supports them.
-        assert_eq!(
-            weakness("AddressSanitizer", "heap-buffer-overflow", None, false),
-            None
+    }
+
+    fn fixture_directory(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/diagnostics")
+            .join(name)
+    }
+
+    #[test]
+    fn every_canary_report_from_both_macos_compilers_yields_its_summary_kind() {
+        // 77 real reports, one per detected sanitizer check and compiler. `expected.tsv`
+        // was made from their SUMMARY lines with text tools, not this parser.
+        let root = fixture_directory("canaries");
+        let sources: Vec<PathBuf> = std::fs::read_to_string(root.join("sources.txt"))
+            .unwrap()
+            .lines()
+            .map(PathBuf::from)
+            .collect();
+        let context = SourceContext {
+            snapshot: Path::new("/fixture/lab/canaries"),
+            files: &sources,
+        };
+        let expected = std::fs::read_to_string(root.join("expected.tsv")).unwrap();
+        let mut kinds = std::collections::BTreeSet::new();
+        for line in expected.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [name, sanitizer, kind] = fields[..] else {
+                panic!("malformed index line: {line}");
+            };
+            let text = std::fs::read_to_string(root.join(format!("{name}.stderr"))).unwrap();
+            let findings = parse(&text, &context, &FAMILIES);
+            assert_eq!(findings.len(), 1, "{name}: {findings:#?}");
+            let finding = &findings[0];
+            assert_eq!(
+                (finding.sanitizer.as_str(), finding.kind.as_str()),
+                (sanitizer, kind),
+                "{name}"
+            );
+            assert!(
+                !finding.stack.is_empty() && finding.stack.len() <= STACK_FRAMES,
+                "{name}: {} frames",
+                finding.stack.len()
+            );
+            assert_eq!(finding.fingerprint.len(), 32, "{name}");
+            // A located finding names the canary source relative to the snapshot.
+            if let Some(location) = &finding.location {
+                assert!(
+                    !location.file.contains("/fixture/lab/canaries"),
+                    "{name}: {}",
+                    location.file
+                );
+            }
+            assert!(
+                !finding.summary.contains("/fixture/lab/canaries/"),
+                "{name}: {}",
+                finding.summary
+            );
+            kinds.insert(format!("{sanitizer}:{kind}"));
+        }
+        assert_eq!(expected.lines().count(), 77);
+        assert_eq!(kinds.len(), 34, "{kinds:?}");
+        // A bad downcast is only caught because C++ builds add `vptr`.
+        assert!(kinds.contains("UndefinedBehaviorSanitizer:dynamic-type-mismatch"));
+    }
+
+    #[test]
+    fn runtime_failures_and_warnings_are_never_findings_and_never_clean() {
+        let read = |name: &str| {
+            std::fs::read_to_string(fixture_directory("runtime").join(format!("{name}.stderr")))
+                .unwrap()
+        };
+        // The runtime refused its options, lacks a feature, or only warned.
+        for name in ["flag-parsing-failed", "leaks-unsupported", "allocator-warning"] {
+            let text = read(name);
+            assert!(parse_in(&text, "/s", &[]).is_empty(), "{name}");
+            assert!(has_fragment(&text), "{name}");
+        }
+        for line in [
+            "==62196==WARNING: Can't read from symbolizer at fd 3",
+            "==62196==WARNING: atos failed to symbolize address \"0x10471ca40\"",
+            "==1==ABORTING",
+            "AddressSanitizer:DEADLYSIGNAL",
+            "  ==7==ERROR: something",
+        ] {
+            assert!(has_fragment(line), "{line}");
+            assert!(parse_in(line, "/s", &[]).is_empty(), "{line}");
+        }
+        // Text that merely resembles the runtime's prefix is not a fragment.
+        for line in ["== results ==", "==abc==", "a == b", "====", "==12= ="] {
+            assert!(!has_fragment(line), "{line}");
+        }
+        // With symbolization off a report is still complete; frames are unnamed.
+        let unsymbolized = parse_in(&read("symbolize-off"), "/fixture/lab/canaries", &[]);
+        assert_eq!(unsymbolized.len(), 1);
+        assert_eq!(unsymbolized[0].kind, "heap-buffer-overflow");
+        assert!(unsymbolized[0].stack.len() >= 3);
+        assert!(
+            unsymbolized[0]
+                .stack
+                .iter()
+                .all(|frame| frame.function.is_none() && frame.file.is_none())
         );
-        assert_eq!(
-            weakness("AddressSanitizer", "SEGV", Some(AccessKind::Read), false),
-            None
+        assert!(unsymbolized[0].location.is_none());
+        // A report followed by an abort is the same finding.
+        let aborted = parse_in(
+            &read("abort-on-error"),
+            "/fixture/lab/canaries",
+            &["asan_heap_overflow.c"],
         );
+        assert_eq!(aborted.len(), 1);
+        assert_eq!(functions(&aborted[0].stack)[..2], ["store", "main"]);
+        assert_eq!(aborted[0].location.as_ref().unwrap().file, "asan_heap_overflow.c");
+    }
+
+    #[test]
+    fn several_reports_in_one_stream_are_kept_in_order_up_to_the_bound() {
+        let overflow = fixture!("llvm-23-symbolizer/signed-overflow");
+        let shift = fixture!("llvm-23-symbolizer/shift");
+        let heap = fixture!("llvm-23-symbolizer/heap-overflow-read");
+        let stream = format!("{overflow}{shift}program output\n{overflow}{heap}");
+        let findings = parse_in(&stream, "/fixture/evidence staging/project", &["faults.c"]);
+        let kinds: Vec<&str> = findings.iter().map(|f| f.kind.as_str()).collect();
         assert_eq!(
-            weakness("AddressSanitizer", "stack-use-after-scope", None, false),
-            Some(562)
+            kinds,
+            [
+                "signed-integer-overflow",
+                "invalid-shift-exponent",
+                "signed-integer-overflow",
+                "heap-buffer-overflow"
+            ]
         );
+        assert_eq!(findings[0].fingerprint, findings[2].fingerprint);
+        assert_ne!(findings[0].fingerprint, findings[1].fingerprint);
+        assert_eq!(findings[3].cwe, Some(125));
+        // A flood of reports is cut at the bound instead of growing the result.
+        let flood = overflow.repeat(FINDINGS + 9);
         assert_eq!(
-            weakness("AddressSanitizer", "stack-use-after-return", None, false),
-            Some(562)
+            parse_in(&flood, "/fixture/evidence staging/project", &["faults.c"]).len(),
+            FINDINGS
         );
+    }
+
+    #[test]
+    fn older_placement_wording_is_read_like_the_current_one() {
+        let current = fixture!("llvm-23-symbolizer/heap-overflow-read");
+        assert!(current.contains(" bytes after "), "fixture wording changed");
+        let older = current.replace(" bytes after ", " bytes to the right of ");
+        let (now, then) = (one(current), one(&older));
         assert_eq!(
-            weakness("AddressSanitizer", "alloc-dealloc-mismatch", None, false),
-            Some(762)
+            then.description.as_deref().unwrap(),
+            now.description.as_deref().unwrap().replace(" after ", " to the right of ")
         );
-        assert_eq!(
-            weakness(
-                "UndefinedBehaviorSanitizer",
-                "invalid-shift-base",
-                None,
-                false
-            ),
-            Some(1335)
-        );
-        assert_eq!(
-            weakness(
-                "UndefinedBehaviorSanitizer",
-                "undefined-behavior",
-                None,
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            weakness("ThreadSanitizer", "double-free", None, false),
-            None
-        );
+        assert_eq!((then.kind, then.cwe, then.fingerprint), (now.kind, now.cwe, now.fingerprint));
+    }
+
+    #[test]
+    fn weakness_candidates_follow_the_versioned_table() {
+        assert_eq!(CWE_MAPPING, "boundscope.cwe.v1");
+        let facts = |access: Option<AccessKind>| Placement {
+            access,
+            ..Placement::default()
+        };
+        let asan = |kind: &str, access: Option<AccessKind>| {
+            weakness("AddressSanitizer", kind, &facts(access))
+        };
+        let (read, write) = (Some(AccessKind::Read), Some(AccessKind::Write));
+        // Overflows: by region, except that a read is an out-of-bounds read.
+        for (kind, written, unknown) in [
+            ("heap-buffer-overflow", 122, 122),
+            ("stack-buffer-overflow", 121, 121),
+            ("dynamic-stack-buffer-overflow", 121, 121),
+            ("global-buffer-overflow", 787, 787),
+            ("intra-object-overflow", 787, 787),
+            ("container-overflow", 787, 787),
+        ] {
+            assert_eq!(asan(kind, write), Some(written), "{kind}");
+            assert_eq!(asan(kind, None), Some(unknown), "{kind}");
+            assert_eq!(asan(kind, read), Some(125), "{kind}");
+        }
+        assert_eq!(asan("stack-buffer-underflow", write), Some(124));
+        assert_eq!(asan("stack-buffer-underflow", read), Some(127));
+        for (kind, cwe) in [
+            ("heap-use-after-free", 416),
+            ("stack-use-after-return", 562),
+            ("stack-use-after-scope", 825),
+            ("double-free", 415),
+            ("alloc-dealloc-mismatch", 762),
+            ("new-delete-type-mismatch", 762),
+            ("memcpy-param-overlap", 475),
+            ("strcpy-param-overlap", 475),
+            ("negative-size-param", 195),
+            ("allocation-size-too-big", 789),
+            ("out-of-memory", 789),
+            ("calloc-overflow", 190),
+            ("invalid-aligned-alloc-alignment", 628),
+            ("stack-overflow", 674),
+            ("BUS", 119),
+            ("SEGV", 119),
+            ("unknown-crash", 119),
+            ("FPE", 369),
+            ("ABRT", 617),
+            ("initialization-order-fiasco", 908),
+            ("invalid-pointer-pair", 469),
+        ] {
+            assert_eq!(asan(kind, None), Some(cwe), "{kind}");
+        }
+        // A crash is a null dereference only when the report says so.
+        let null = Placement {
+            null_page: true,
+            ..Placement::default()
+        };
+        assert_eq!(weakness("AddressSanitizer", "SEGV", &null), Some(476));
+        // A free of memory that is not a heap block, by what the report locates.
+        let placed = |on_stack: bool, region: &'static str| Placement {
+            on_stack,
+            region: (!region.is_empty()).then_some(region),
+            ..Placement::default()
+        };
+        let bad_free = |placement: Placement<'_>| weakness("AddressSanitizer", "bad-free", &placement);
+        assert_eq!(bad_free(placed(true, "")), Some(590));
+        assert_eq!(bad_free(placed(false, "0 bytes inside of global variable 'g'")), Some(590));
+        assert_eq!(bad_free(placed(false, "8 bytes inside of 16-byte region")), Some(761));
+        assert_eq!(bad_free(placed(false, "")), Some(763));
+        // No class is claimed where the table has none.
+        for kind in ["TRAP", "ILL", "odr-violation", "use-after-poison", "unknown", "16"] {
+            assert_eq!(asan(kind, None), None, "{kind}");
+        }
+        let ubsan = |kind: &str| weakness("UndefinedBehaviorSanitizer", kind, &facts(None));
+        for (kind, cwe) in [
+            ("signed-integer-overflow", 190),
+            ("unsigned-integer-overflow", 190),
+            ("integer-divide-by-zero", 369),
+            ("float-divide-by-zero", 369),
+            ("invalid-shift-base", 1335),
+            ("invalid-shift-exponent", 1335),
+            ("null-pointer-use", 476),
+            ("invalid-null-argument", 476),
+            ("invalid-null-return", 476),
+            ("nullptr-with-offset", 476),
+            ("out-of-bounds-index", 129),
+            ("local-out-of-bounds", 129),
+            ("pointer-overflow", 823),
+            ("float-cast-overflow", 681),
+            ("implicit-unsigned-integer-truncation", 197),
+            ("implicit-signed-integer-truncation", 197),
+            ("implicit-integer-sign-change", 195),
+            ("dynamic-type-mismatch", 843),
+            ("function-type-mismatch", 686),
+            ("misaligned-pointer-use", 758),
+            ("invalid-bool-load", 758),
+            ("invalid-enum-load", 758),
+            ("unreachable-call", 758),
+            ("missing-return", 758),
+            ("invalid-builtin-use", 758),
+            ("non-positive-vla-index", 758),
+            ("undefined-behavior", 758),
+        ] {
+            assert_eq!(ubsan(kind), Some(cwe), "{kind}");
+        }
+        assert_eq!(ubsan("insufficient-object-size"), None);
+        assert_eq!(ubsan("heap-buffer-overflow"), None);
+        // Other runtimes get rows when their profile is added.
+        assert_eq!(weakness("ThreadSanitizer", "double-free", &facts(None)), None);
     }
 
     #[test]
@@ -1109,7 +1332,7 @@ mod tests {
         );
         let finding = &findings[0];
         assert_eq!(finding.kind, "heap-buffer-overflow");
-        assert_eq!(finding.cwe, Some(787));
+        assert_eq!(finding.cwe, Some(122));
         assert_eq!(
             functions(&finding.stack),
             [
@@ -1262,7 +1485,8 @@ mod tests {
         // A real report cut off anywhere before its summary yields nothing.
         let full = fixture!("linux-clang-18/use-after-free");
         let summary_at = full.find("SUMMARY:").unwrap();
-        let marker_end = full.find("Sanitizer:").unwrap() + "Sanitizer:".len();
+        // The runtime's `==<pid>==` prefix is enough to know it spoke.
+        let marker_end = full.find("==ERROR").unwrap() + 2;
         for cut in [
             0,
             1,
