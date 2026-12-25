@@ -1,0 +1,21 @@
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==58776==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000010 (pc 0x000102938e5c bp 0x00016d4c7560 sp 0x00016d4c7560 T0)
+==58776==The signal is caused by a READ memory access.
+==58776==Hint: address points to the zero page.
+    #0 0x000102938e5c in wild_read faults.c:44
+    #1 0x000102938a8c in main faults.c:91
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+==58776==Register values:
+ x[0] = 0x0000000000000000   x[1] = 0x000000016d4c7d96   x[2] = 0x00000001029393a0   x[3] = 0x0000000000000000  
+ x[4] = 0x0000000000000001   x[5] = 0x0000000000000001   x[6] = 0x000000016cccc000   x[7] = 0x0000000000000001  
+ x[8] = 0x0000000000000010   x[9] = 0x0000000000000000  x[10] = 0x0000000000000000  x[11] = 0x0000007020547275  
+x[12] = 0x0000000000000001  x[13] = 0x0000000000000002  x[14] = 0xf9f90200f9f90000  x[15] = 0x00007fffffffffff  
+x[16] = 0x0000000102f9aa10  x[17] = 0x0000000103030c18  x[18] = 0x0000000000000000  x[19] = 0x00006020000000b0  
+x[20] = 0x000000016d4c7d96  x[21] = 0x0000007000020000  x[22] = 0xfffffffffffffff0  x[23] = 0x00000001f0f1f660  
+x[24] = 0x0000000000000001  x[25] = 0x000000016d4c77a0  x[26] = 0x00000001f0f1f670  x[27] = 0x0000000000000000  
+x[28] = 0x0000000000000000     fp = 0x000000016d4c7560     lr = 0x0000000102938a90     sp = 0x000000016d4c7560  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV faults.c:44 in wild_read
+==58776==ABORTING

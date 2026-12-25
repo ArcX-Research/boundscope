@@ -1,6 +1,7 @@
-use crate::Result;
+use crate::{Result, isolation::Isolation};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, Read},
     os::{
@@ -14,10 +15,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Why the supervisor stopped watching a process. `Exited` means the process
+/// ended by itself (normally or by a signal); every other value means the
+/// supervisor intervened or could not observe a complete run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Termination {
+    Exited,
+    Cancelled,
+    TimedOut,
+    OutputLimit,
+    DescendantsTerminated,
+    OutputIncomplete,
+    SupervisorError,
+}
+
+impl Termination {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::OutputLimit => "output_limit",
+            Self::DescendantsTerminated => "descendants_terminated",
+            Self::OutputIncomplete => "output_incomplete",
+            Self::SupervisorError => "supervisor_error",
+        }
+    }
+}
+
+impl std::fmt::Display for Termination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessResult {
-    pub termination: String,
+    pub termination: Termination,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub duration_ms: u64,
@@ -104,31 +140,41 @@ pub struct Invocation<'a> {
     pub args: &'a [String],
     pub cwd: &'a Path,
     pub stdin: Option<&'a Path>,
+    /// The complete environment of the child, apart from HOME and TMPDIR,
+    /// which always point inside `cwd`. Nothing is inherited.
+    pub env: &'a BTreeMap<String, String>,
+    pub isolation: &'a Isolation,
     pub timeout_ms: u64,
     pub output_bytes: usize,
 }
 
-pub fn runtime_options() -> std::collections::BTreeMap<String, String> {
-    [
-        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-        ("LANG", "C"),
-        ("LC_ALL", "C"),
-        (
-            "ASAN_OPTIONS",
-            "halt_on_error=1:abort_on_error=0:detect_leaks=0",
-        ),
-        ("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.into(), value.into()))
-    .collect()
+impl ProcessResult {
+    /// A result for work the supervisor could not start or observe.
+    pub fn supervisor_error(error: String) -> Self {
+        Self {
+            termination: Termination::SupervisorError,
+            exit_code: None,
+            signal: None,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: error,
+            captured_bytes: 0,
+            output_truncated: false,
+        }
+    }
+}
+
+/// Run under the supervisor; a failure to start or observe the process is
+/// recorded as `supervisor_error` instead of being lost.
+pub fn execute(invocation: Invocation<'_>, cancelled: &AtomicBool) -> ProcessResult {
+    run(invocation, cancelled).unwrap_or_else(ProcessResult::supervisor_error)
 }
 
 pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<ProcessResult> {
     let start = Instant::now();
     if cancelled.load(Ordering::Acquire) {
         return Ok(ProcessResult {
-            termination: "cancelled".into(),
+            termination: Termination::Cancelled,
             exit_code: None,
             signal: None,
             duration_ms: 0,
@@ -143,7 +189,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
         .args(invocation.args)
         .current_dir(invocation.cwd)
         .env_clear()
-        .envs(runtime_options())
+        .envs(invocation.env)
         .env("HOME", invocation.cwd.join("home"))
         .env("TMPDIR", invocation.cwd.join("tmp"))
         .stdin(match invocation.stdin {
@@ -153,6 +199,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    invocation.isolation.apply(&mut command)?;
     let mut group = ChildGroup {
         cleaned: false,
         child: command
@@ -167,7 +214,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
     let mut stderr = Vec::new();
     let mut captured_bytes = 0;
     let mut truncated = false;
-    let mut termination = "exited".to_string();
+    let mut termination = Termination::Exited;
     let status;
     loop {
         drain(
@@ -185,13 +232,13 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
             &mut truncated,
         )?;
         if cancelled.load(Ordering::Acquire) {
-            termination = "cancelled".into();
+            termination = Termination::Cancelled;
         } else if truncated {
-            termination = "output_limit".into();
+            termination = Termination::OutputLimit;
         } else if start.elapsed() >= Duration::from_millis(invocation.timeout_ms) {
-            termination = "timed_out".into();
+            termination = Termination::TimedOut;
         }
-        if termination != "exited" {
+        if termination != Termination::Exited {
             group.kill_group();
             status = group.child.wait().map_err(|e| e.to_string())?;
             break;
@@ -218,12 +265,12 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
                     &mut truncated,
                 )?;
                 if truncated {
-                    termination = "output_limit".into();
+                    termination = Termination::OutputLimit;
                     group.kill_group();
                     break;
                 }
                 if cancelled.load(Ordering::Acquire) {
-                    termination = "cancelled".into();
+                    termination = Termination::Cancelled;
                     group.kill_group();
                     break;
                 }
@@ -233,9 +280,9 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
                 }
                 if Instant::now() >= until {
                     if group.kill_group() {
-                        termination = "descendants_terminated".into();
+                        termination = Termination::DescendantsTerminated;
                     } else if !out_done || !err_done {
-                        termination = "output_incomplete".into();
+                        termination = Termination::OutputIncomplete;
                     }
                     break;
                 }
@@ -246,7 +293,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
         thread::sleep(Duration::from_millis(5));
     }
     // Capture the tail after terminating a process, still within the same byte cap.
-    if termination != "exited" {
+    if termination != Termination::Exited {
         let _ = drain(
             &mut stdout_pipe,
             &mut stdout,
@@ -276,6 +323,8 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
 
 impl ProcessResult {
     pub fn succeeded(&self) -> bool {
-        self.termination == "exited" && self.exit_code == Some(0) && !self.output_truncated
+        self.termination == Termination::Exited
+            && self.exit_code == Some(0)
+            && !self.output_truncated
     }
 }

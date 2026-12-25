@@ -1,0 +1,209 @@
+//! The typed vocabulary shared by reports, traces, the CLI and MCP. Wire names
+//! are part of the evidence format: never rename a variant in place.
+use crate::process::Termination;
+use serde::{Deserialize, Serialize};
+
+/// What a run did. A check target's kind selects check, fuzz or prove;
+/// analyze applies to any target.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    Check,
+    Fuzz,
+    Prove,
+    Analyze,
+}
+
+impl OperationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Fuzz => "fuzz",
+            Self::Prove => "prove",
+            Self::Analyze => "analyze",
+        }
+    }
+}
+
+/// The result of one executed case. Only `no_error_observed` and
+/// `sanitizer_error` describe a complete observation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStatus {
+    NoErrorObserved,
+    SanitizerError,
+    ExecutionFailed,
+    Cancelled,
+    TimedOut,
+    OutputLimit,
+    DescendantsTerminated,
+    OutputIncomplete,
+    SupervisorError,
+}
+
+impl CaseStatus {
+    /// The status forced by a supervisor intervention, if there was one.
+    pub fn from_termination(termination: Termination) -> Option<Self> {
+        match termination {
+            Termination::Exited => None,
+            Termination::Cancelled => Some(Self::Cancelled),
+            Termination::TimedOut => Some(Self::TimedOut),
+            Termination::OutputLimit => Some(Self::OutputLimit),
+            Termination::DescendantsTerminated => Some(Self::DescendantsTerminated),
+            Termination::OutputIncomplete => Some(Self::OutputIncomplete),
+            Termination::SupervisorError => Some(Self::SupervisorError),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoErrorObserved => "no_error_observed",
+            Self::SanitizerError => "sanitizer_error",
+            Self::ExecutionFailed => "execution_failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::OutputLimit => "output_limit",
+            Self::DescendantsTerminated => "descendants_terminated",
+            Self::OutputIncomplete => "output_incomplete",
+            Self::SupervisorError => "supervisor_error",
+        }
+    }
+
+    /// True when the case ran to its own end under working instrumentation.
+    pub fn observed(self) -> bool {
+        matches!(self, Self::NoErrorObserved | Self::SanitizerError)
+    }
+}
+
+/// What a report concluded. Each operation uses its own pair of conclusive
+/// values so that a proof, a clean test run and a quiet static analysis can
+/// never be mistaken for one another.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    FindingsObserved,
+    NoErrorsObserved,
+    Incomplete,
+    CounterexampleFound,
+    ProvedWithinBounds,
+    WarningsReported,
+    NoWarningsReported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeClass {
+    Clean,
+    Findings,
+    Incomplete,
+}
+
+impl Outcome {
+    pub fn class(self) -> OutcomeClass {
+        match self {
+            Self::NoErrorsObserved | Self::ProvedWithinBounds | Self::NoWarningsReported => {
+                OutcomeClass::Clean
+            }
+            Self::FindingsObserved | Self::CounterexampleFound | Self::WarningsReported => {
+                OutcomeClass::Findings
+            }
+            Self::Incomplete => OutcomeClass::Incomplete,
+        }
+    }
+
+    /// Process exit code for the CLI: 0 clean, 1 findings, 2 incomplete.
+    pub fn exit_code(self) -> i32 {
+        match self.class() {
+            OutcomeClass::Clean => 0,
+            OutcomeClass::Findings => 1,
+            OutcomeClass::Incomplete => 2,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FindingsObserved => "findings_observed",
+            Self::NoErrorsObserved => "no_errors_observed",
+            Self::Incomplete => "incomplete",
+            Self::CounterexampleFound => "counterexample_found",
+            Self::ProvedWithinBounds => "proved_within_bounds",
+            Self::WarningsReported => "warnings_reported",
+            Self::NoWarningsReported => "no_warnings_reported",
+        }
+    }
+}
+
+/// Whether the planned work ran to its end.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Execution {
+    Complete,
+    Incomplete,
+    Cancelled,
+}
+
+impl Execution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Incomplete => "incomplete",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_names_match_the_strings_used_by_earlier_reports() {
+        for (status, name) in [
+            (CaseStatus::NoErrorObserved, "no_error_observed"),
+            (CaseStatus::SanitizerError, "sanitizer_error"),
+            (CaseStatus::ExecutionFailed, "execution_failed"),
+            (CaseStatus::TimedOut, "timed_out"),
+            (CaseStatus::OutputLimit, "output_limit"),
+            (
+                CaseStatus::DescendantsTerminated,
+                "descendants_terminated",
+            ),
+            (CaseStatus::OutputIncomplete, "output_incomplete"),
+            (CaseStatus::SupervisorError, "supervisor_error"),
+            (CaseStatus::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), name);
+            assert_eq!(status.as_str(), name);
+        }
+        for termination in [
+            Termination::Cancelled,
+            Termination::TimedOut,
+            Termination::OutputLimit,
+            Termination::DescendantsTerminated,
+            Termination::OutputIncomplete,
+            Termination::SupervisorError,
+        ] {
+            let status = CaseStatus::from_termination(termination).unwrap();
+            assert_eq!(status.as_str(), termination.as_str());
+            assert!(!status.observed());
+        }
+        assert!(CaseStatus::from_termination(Termination::Exited).is_none());
+        for (outcome, name, code) in [
+            (Outcome::NoErrorsObserved, "no_errors_observed", 0),
+            (Outcome::FindingsObserved, "findings_observed", 1),
+            (Outcome::Incomplete, "incomplete", 2),
+            (Outcome::ProvedWithinBounds, "proved_within_bounds", 0),
+            (Outcome::CounterexampleFound, "counterexample_found", 1),
+            (Outcome::NoWarningsReported, "no_warnings_reported", 0),
+            (Outcome::WarningsReported, "warnings_reported", 1),
+        ] {
+            assert_eq!(serde_json::to_value(outcome).unwrap(), name);
+            assert_eq!(outcome.as_str(), name);
+            assert_eq!(outcome.exit_code(), code);
+        }
+        assert_eq!(
+            serde_json::to_value(Execution::Cancelled).unwrap(),
+            "cancelled"
+        );
+        assert_eq!(serde_json::to_value(OperationKind::Prove).unwrap(), "prove");
+    }
+}

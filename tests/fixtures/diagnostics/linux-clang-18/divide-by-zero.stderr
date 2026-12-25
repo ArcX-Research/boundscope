@@ -1,0 +1,8 @@
+/fixture/evidence staging/project/faults.c:54:18: runtime error: division by zero
+    #0 0xaaaabd901004 in divide /fixture/evidence staging/project/faults.c:54:18
+    #1 0xaaaabd900bac in main /fixture/evidence staging/project/faults.c:95:24
+    #2 0xffffb3d584c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffffb3d58594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaabd82452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+SUMMARY: UndefinedBehaviorSanitizer: integer-divide-by-zero /fixture/evidence staging/project/faults.c:54:18 

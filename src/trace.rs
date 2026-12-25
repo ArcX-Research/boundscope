@@ -1,11 +1,14 @@
 //! Local diagnostic breadcrumbs, deliberately separate from sensitive evidence.
-//! SECURITY: events accept typed phases and numeric process facts, never raw
-//! errors, paths, inputs, arguments, source, environment values or process logs.
+//! SECURITY: events accept typed phases, typed profiles and numeric process
+//! facts, never raw errors, paths, inputs, arguments, source, environment
+//! values or process logs.
 use crate::{
     Result,
     files::Directory,
-    process::ProcessResult,
-    report::{Report, Store, private_dir, valid_report_id},
+    instrument::Profile,
+    model::OperationKind,
+    process::{ProcessResult, Termination},
+    report::{Store, private_dir, valid_report_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,15 +18,20 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA: &str = "boundscope.trace-event.v1";
-pub const TRACE_BYTES: usize = 64 * 1024;
-const EVENT_LIMIT: usize = 64;
+/// Written by 0.1. Still read; never written.
+const SCHEMA_V1: &str = "boundscope.trace-event.v1";
+const SCHEMA: &str = "boundscope.trace-event.v2";
+pub const TRACE_BYTES: usize = 512 * 1024;
+pub const EVENT_LIMIT: usize = 512;
 
+/// What was asked for. The concrete operation is only known once the
+/// configuration or baseline has been read; see [`Event::Resolved`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Check,
     Retest,
+    Analyze,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,13 +39,40 @@ pub enum Operation {
 pub enum Phase {
     Configuration,
     Baseline,
+    /// v1 name of `Toolchain`; kept so v1 traces read back unchanged.
     Compiler,
+    Isolation,
+    Toolchain,
     Definition,
     Snapshot,
+    Controls,
     Build,
     Case,
+    Fuzz,
+    Replay,
+    Minimize,
+    Analysis,
+    Proof,
+    Coverage,
     Verification,
     Publication,
+}
+
+impl Phase {
+    fn in_v1(self) -> bool {
+        matches!(
+            self,
+            Self::Configuration
+                | Self::Baseline
+                | Self::Compiler
+                | Self::Definition
+                | Self::Snapshot
+                | Self::Build
+                | Self::Case
+                | Self::Verification
+                | Self::Publication
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,38 +86,16 @@ pub struct ProcessFacts {
     pub output_truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Termination {
-    Exited,
-    Cancelled,
-    TimedOut,
-    OutputLimit,
-    DescendantsTerminated,
-    OutputIncomplete,
-    SupervisorError,
-}
-
 impl ProcessFacts {
-    fn from_process(p: &ProcessResult) -> Result<Self> {
-        let termination = match p.termination.as_str() {
-            "exited" => Termination::Exited,
-            "cancelled" => Termination::Cancelled,
-            "timed_out" => Termination::TimedOut,
-            "output_limit" => Termination::OutputLimit,
-            "descendants_terminated" => Termination::DescendantsTerminated,
-            "output_incomplete" => Termination::OutputIncomplete,
-            "supervisor_error" => Termination::SupervisorError,
-            _ => return Err("unknown process termination; trace not written".into()),
-        };
-        Ok(Self {
-            termination,
+    fn from_process(p: &ProcessResult) -> Self {
+        Self {
+            termination: p.termination,
             exit_code: p.exit_code,
             signal: p.signal,
             duration_ms: p.duration_ms,
             captured_bytes: p.captured_bytes,
             output_truncated: p.output_truncated,
-        })
+        }
     }
 }
 
@@ -96,12 +109,22 @@ pub enum Event {
         os: String,
         architecture: String,
     },
+    /// The operation the request turned out to be, and whether it compares
+    /// against a baseline. Not present in v1 traces.
+    Resolved {
+        operation: OperationKind,
+        retest: bool,
+    },
     PhaseStarted {
         phase: Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<Profile>,
         case_index: Option<usize>,
     },
     ProcessFinished {
         phase: Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<Profile>,
         case_index: Option<usize>,
         process: ProcessFacts,
     },
@@ -110,9 +133,25 @@ pub enum Event {
     },
     Failed {
         phase: Phase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<Profile>,
         case_index: Option<usize>,
         cancelled: bool,
     },
+}
+
+impl Event {
+    /// Whether a v1 writer could have produced this event.
+    fn in_v1(&self) -> bool {
+        match self {
+            Self::Started { operation, .. } => *operation != Operation::Analyze,
+            Self::Resolved { .. } => false,
+            Self::PhaseStarted { phase, profile, .. }
+            | Self::ProcessFinished { phase, profile, .. }
+            | Self::Failed { phase, profile, .. } => phase.in_v1() && profile.is_none(),
+            Self::ReportSaved { .. } => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +188,7 @@ pub struct Trace {
     sequence: usize,
     bytes: usize,
     phase: Phase,
+    profile: Option<Profile>,
     case_index: Option<usize>,
 }
 
@@ -169,6 +209,7 @@ impl Trace {
             sequence: 0,
             bytes: 0,
             phase: Phase::Configuration,
+            profile: None,
             case_index: None,
         };
         let created_unix_ms = SystemTime::now()
@@ -212,32 +253,47 @@ impl Trace {
         Ok(())
     }
 
+    pub fn resolved(&mut self, operation: OperationKind, retest: bool) -> Result<()> {
+        self.write(Event::Resolved { operation, retest })
+    }
+
+    /// The profile later phases and processes belong to; `None` outside one.
+    pub fn profile(&mut self, profile: Option<Profile>) {
+        self.profile = profile;
+    }
+
     pub fn phase(&mut self, phase: Phase, case_index: Option<usize>) -> Result<()> {
         self.phase = phase;
         self.case_index = case_index;
-        self.write(Event::PhaseStarted { phase, case_index })
+        self.write(Event::PhaseStarted {
+            phase,
+            profile: self.profile,
+            case_index,
+        })
     }
 
     pub fn process(&mut self, process: &ProcessResult) -> Result<()> {
         self.write(Event::ProcessFinished {
             phase: self.phase,
+            profile: self.profile,
             case_index: self.case_index,
-            process: ProcessFacts::from_process(process)?,
+            process: ProcessFacts::from_process(process),
         })
     }
 
-    pub fn saved(&mut self, report: &Report) -> Result<()> {
-        if report.id != self.id {
+    pub fn saved(&mut self, report_id: &str) -> Result<()> {
+        if report_id != self.id {
             return Err("trace/report identity mismatch".into());
         }
         self.write(Event::ReportSaved {
-            report_id: report.id.clone(),
+            report_id: report_id.into(),
         })
     }
 
     pub fn failed(&mut self, cancelled: bool) -> Result<()> {
         self.write(Event::Failed {
             phase: self.phase,
+            profile: self.profile,
             case_index: self.case_index,
             cancelled,
         })
@@ -260,14 +316,20 @@ pub fn load(store: &Store, id: &str) -> Result<TraceView> {
         }
         let record: Record =
             serde_json::from_slice(line).map_err(|e| format!("invalid trace record: {e}"))?;
-        if record.schema != SCHEMA
+        // One file holds one schema; a v1 file holds only what v1 could write.
+        let schema_matches = match events.first() {
+            Some(first) => record.schema == first.schema,
+            None => record.schema == SCHEMA || record.schema == SCHEMA_V1,
+        };
+        if !schema_matches
+            || (record.schema == SCHEMA_V1 && !record.detail.in_v1())
             || record.trace_id != id
             || record.sequence != events.len()
             || events
                 .last()
                 .is_some_and(|previous| previous.elapsed_ms > record.elapsed_ms)
         {
-            return Err("trace identity, sequence or time mismatch".into());
+            return Err("trace schema, identity, sequence or time mismatch".into());
         }
         if matches!(record.detail, Event::Started { .. }) != events.is_empty() {
             return Err("trace must start with exactly one started event".into());
@@ -287,14 +349,18 @@ pub fn load(store: &Store, id: &str) -> Result<TraceView> {
         }
         events.push(record);
     }
-    if events.is_empty() {
+    let Some(first) = events.first() else {
         return Err("trace has no complete start record".into());
-    }
+    };
     if state != "unfinished" && complete_len != bytes.len() {
         return Err("trace has data after completion".into());
     }
     Ok(TraceView {
-        schema: "boundscope.trace.v1",
+        schema: if first.schema == SCHEMA_V1 {
+            "boundscope.trace.v1"
+        } else {
+            "boundscope.trace.v2"
+        },
         trace_id: id.into(),
         state,
         report_id,
@@ -398,6 +464,131 @@ mod tests {
             trace.phase(Phase::Build, None).unwrap();
         }
         assert!(trace.phase(Phase::Build, None).is_err());
-        assert_eq!(load(&store, &trace.id).unwrap().events.len(), EVENT_LIMIT);
+        let view = load(&store, &trace.id).unwrap();
+        assert_eq!(view.events.len(), EVENT_LIMIT);
+        let size = fs::metadata(store.root.join("traces").join(format!("{}.jsonl", trace.id)))
+            .unwrap()
+            .len() as usize;
+        assert!(size <= TRACE_BYTES, "{size}");
+    }
+
+    #[test]
+    fn v2_events_carry_only_typed_facts_and_read_back() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::open(&scratch.path().join("store")).unwrap();
+        let mut trace = Trace::start(&store, Operation::Retest).unwrap();
+        trace.resolved(OperationKind::Check, true).unwrap();
+        trace.profile(Some(Profile::AsanUbsan));
+        trace.phase(Phase::Controls, None).unwrap();
+        trace.phase(Phase::Case, Some(3)).unwrap();
+        trace
+            .process(&ProcessResult::supervisor_error(
+                "secret /private/path".into(),
+            ))
+            .unwrap();
+        trace.profile(None);
+        trace.phase(Phase::Verification, None).unwrap();
+        trace.failed(true).unwrap();
+        let view = load(&store, &trace.id).unwrap();
+        assert_eq!(view.schema, "boundscope.trace.v2");
+        assert_eq!(view.state, "cancelled");
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(!text.contains("secret") && !text.contains("/private"));
+        let events: Vec<serde_json::Value> = view
+            .events
+            .iter()
+            .map(|record| serde_json::to_value(&record.detail).unwrap())
+            .collect();
+        assert_eq!(events[0]["operation"], "retest");
+        assert_eq!(
+            events[1],
+            serde_json::json!({"event":"resolved","operation":"check","retest":true})
+        );
+        assert_eq!(
+            events[2],
+            serde_json::json!({"event":"phase_started","phase":"controls","profile":"asan-ubsan","case_index":null})
+        );
+        assert_eq!(events[4]["process"]["termination"], "supervisor_error");
+        assert_eq!(events[4]["profile"], "asan-ubsan");
+        assert_eq!(events[4]["case_index"], 3);
+        // Outside a profile the field is absent, as in v1.
+        assert_eq!(
+            events[5],
+            serde_json::json!({"event":"phase_started","phase":"verification","case_index":null})
+        );
+        for phase in [
+            "isolation",
+            "toolchain",
+            "controls",
+            "fuzz",
+            "replay",
+            "minimize",
+            "analysis",
+            "proof",
+            "coverage",
+        ] {
+            assert!(serde_json::from_value::<Phase>(phase.into()).is_ok(), "{phase}");
+        }
+        assert!(serde_json::from_value::<Phase>("shell".into()).is_err());
+    }
+
+    #[test]
+    fn v1_traces_still_load_and_schemas_do_not_mix() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::open(&scratch.path().join("store")).unwrap();
+        private_dir(&store.root.join("traces")).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let path = store.root.join("traces").join(format!("{id}.jsonl"));
+        let line = |schema: &str, sequence: usize, detail: &str| {
+            format!(
+                "{{\"schema\":\"{schema}\",\"trace_id\":\"{id}\",\"sequence\":{sequence},\"elapsed_ms\":{sequence},\"detail\":{detail}}}\n"
+            )
+        };
+        let started = r#"{"event":"started","operation":"check","created_unix_ms":1,"tool_version":"0.1.0","os":"linux","architecture":"aarch64"}"#;
+        let compiler = r#"{"event":"phase_started","phase":"compiler","case_index":null}"#;
+        let saved = format!(r#"{{"event":"report_saved","report_id":"{id}"}}"#);
+        let v1 = [
+            line(SCHEMA_V1, 0, started),
+            line(SCHEMA_V1, 1, compiler),
+            line(SCHEMA_V1, 2, &saved),
+        ]
+        .concat();
+        fs::write(&path, &v1).unwrap();
+        let view = load(&store, id).unwrap();
+        assert_eq!(view.schema, "boundscope.trace.v1");
+        assert_eq!(view.state, "report_saved");
+        // Reading a v1 trace back out reproduces its records exactly.
+        let rewritten: String = view
+            .events
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap() + "\n")
+            .collect();
+        assert_eq!(rewritten, v1);
+
+        let rejected = |text: String| {
+            fs::write(&path, text).unwrap();
+            assert!(load(&store, id).is_err());
+        };
+        // A later record with another schema, in either direction.
+        rejected([line(SCHEMA_V1, 0, started), line(SCHEMA, 1, compiler)].concat());
+        rejected([line(SCHEMA, 0, started), line(SCHEMA_V1, 1, compiler)].concat());
+        // v2-only content under the v1 schema name.
+        for detail in [
+            r#"{"event":"resolved","operation":"check","retest":false}"#,
+            r#"{"event":"phase_started","phase":"controls","case_index":null}"#,
+            r#"{"event":"phase_started","phase":"build","profile":"asan-ubsan","case_index":null}"#,
+        ] {
+            rejected([line(SCHEMA_V1, 0, started), line(SCHEMA_V1, 1, detail)].concat());
+            fs::write(&path, [line(SCHEMA, 0, started), line(SCHEMA, 1, detail)].concat()).unwrap();
+            load(&store, id).unwrap();
+        }
+        rejected(line(SCHEMA_V1, 0, &started.replace("\"check\"", "\"analyze\"")));
+        rejected(line("boundscope.trace-event.v3", 0, started));
+        // Untyped additions are refused in both schemas.
+        rejected([
+            line(SCHEMA, 0, started),
+            line(SCHEMA, 1, r#"{"event":"phase_started","phase":"build","case_index":null,"path":"/tmp/x"}"#),
+        ]
+        .concat());
     }
 }
