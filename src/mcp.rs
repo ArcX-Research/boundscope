@@ -1,4 +1,9 @@
-use crate::{Result, config::CONFIG_BYTES, engine::Engine, trace};
+use crate::{
+    Result,
+    config::CONFIG_BYTES,
+    engine::{Engine, Request},
+    trace,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -102,7 +107,7 @@ fn invoke_read(engine: &Engine, name: &str, args: Value) -> Result<Value> {
         }
         "get_report" => {
             let args: ReportArgs = arguments(args)?;
-            serde_json::to_value(engine.store.load(&args.report_id)?).map_err(|e| e.to_string())
+            serde_json::to_value(engine.store.load_any(&args.report_id)?).map_err(|e| e.to_string())
         }
         "list_traces" => {
             let args: ListArgs = arguments(args)?;
@@ -124,18 +129,16 @@ fn invoke_execution(
     cancel: &AtomicBool,
     started: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
-    let report = match name {
-        "run_checks" => {
-            let args: TargetArgs = arguments(args)?;
-            engine.check_with_trace(&args.target, cancel, started)?
-        }
-        "retest" => {
-            let args: ReportArgs = arguments(args)?;
-            engine.retest_with_trace(&args.report_id, cancel, started)?
-        }
+    let request = match name {
+        "run_checks" => Request::Check {
+            target: arguments::<TargetArgs>(args)?.target,
+        },
+        "retest" => Request::Retest {
+            report_id: arguments::<ReportArgs>(args)?.report_id,
+        },
         _ => return Err("unknown execution tool".into()),
     };
-    Ok(report.summary())
+    Ok(engine.execute(&request, cancel, started)?.summary())
 }
 
 enum Input {

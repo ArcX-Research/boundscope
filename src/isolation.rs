@@ -114,7 +114,13 @@ mod tests {
         let auto = Isolation::resolve(Policy::Auto).unwrap();
         assert_eq!(auto.facts().backend, "none");
         assert!(!auto.facts().verified && !auto.sandboxed());
-        assert!(auto.facts().detail.as_ref().unwrap().contains("unsandboxed"));
+        assert!(
+            auto.facts()
+                .detail
+                .as_ref()
+                .unwrap()
+                .contains("unsandboxed")
+        );
         let off = Isolation::resolve(Policy::Off).unwrap();
         assert_eq!(off.facts(), Isolation::none().facts());
         assert_eq!(serde_json::to_value(Policy::Required).unwrap(), "required");

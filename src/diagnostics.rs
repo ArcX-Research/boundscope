@@ -10,11 +10,15 @@ use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
 /// Frames kept per stack; deeper frames are dropped.
-pub const STACK_FRAMES: usize = 32;
+pub const STACK_FRAMES: usize = 64;
+/// Findings kept per process; later reports in the same stream are dropped.
+pub const FINDINGS: usize = 64;
 const RELATED_STACKS: usize = 4;
-const FINDINGS: usize = 8;
 const LINE_BYTES: usize = 4096;
 const FINGERPRINT_FORMAT: &str = "boundscope.finding.v1";
+/// Version of the diagnostic-to-CWE table in [`weakness`]. Bump it when an
+/// existing row changes; adding rows for a new sanitizer does not need it.
+pub const CWE_MAPPING: &str = "boundscope.cwe.v1";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +81,8 @@ pub struct Finding {
     /// The sanitizer's own name for the error, from its summary line.
     pub kind: String,
     pub summary: String,
+    /// A candidate weakness class for this diagnostic under [`CWE_MAPPING`];
+    /// not a statement about the root cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwe: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,10 +131,22 @@ pub struct SourceContext<'a> {
     pub files: &'a [PathBuf],
 }
 
-/// Sanitizer text that did not form a complete finding still means the run
-/// was not clean.
+/// Text from a sanitizer runtime. When it did not form a complete finding the
+/// run still was not clean: this covers cut-off reports and the runtime's own
+/// failures, such as `Flag parsing failed`, `is not supported on this
+/// platform`, `DEADLYSIGNAL` and symbolizer warnings.
 pub fn has_fragment(stderr: &str) -> bool {
-    stderr.contains("Sanitizer:") || stderr.contains(": runtime error:")
+    stderr.lines().any(|line| {
+        line.contains("Sanitizer:") || line.contains(": runtime error:") || runtime_line(line)
+    })
+}
+
+/// `==<pid>==`, the prefix the runtimes put on their own messages.
+fn runtime_line(line: &str) -> bool {
+    line.trim_start().strip_prefix("==").is_some_and(|rest| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with("==")
+    })
 }
 
 /// Stable identity of a finding: lowercase hex of the first 16 bytes of
@@ -163,30 +181,89 @@ pub fn fingerprint(sanitizer: &str, kind: &str, stack: &[Frame]) -> String {
         .collect()
 }
 
-/// The weakness class of a sanitizer error, where one fits without guessing.
-fn weakness(sanitizer: &str, kind: &str, access: Option<AccessKind>, null_page: bool) -> Option<u32> {
-    match (sanitizer, kind) {
-        ("AddressSanitizer", "heap-buffer-overflow" | "global-buffer-overflow") => {
-            access.map(|access| match access {
-                AccessKind::Write => 787,
-                AccessKind::Read => 125,
-            })
-        }
-        ("AddressSanitizer", "stack-buffer-overflow") => Some(121),
-        ("AddressSanitizer", "heap-use-after-free") => Some(416),
-        ("AddressSanitizer", "double-free") => Some(415),
-        ("AddressSanitizer", "stack-use-after-return" | "stack-use-after-scope") => Some(562),
-        ("AddressSanitizer", "alloc-dealloc-mismatch") => Some(762),
-        ("AddressSanitizer", "SEGV") if null_page => Some(476),
-        ("UndefinedBehaviorSanitizer", "signed-integer-overflow") => Some(190),
-        ("UndefinedBehaviorSanitizer", "integer-divide-by-zero") => Some(369),
-        ("UndefinedBehaviorSanitizer", "null-pointer-use") => Some(476),
-        ("UndefinedBehaviorSanitizer", "out-of-bounds-index") => Some(129),
-        ("UndefinedBehaviorSanitizer", "invalid-shift-base" | "invalid-shift-exponent") => {
-            Some(1335)
-        }
-        _ => None,
-    }
+/// What a report says about the memory it complains about.
+#[derive(Default)]
+struct Placement<'a> {
+    access: Option<AccessKind>,
+    /// The faulting address is in the zero page.
+    null_page: bool,
+    /// The address belongs to a stack frame.
+    on_stack: bool,
+    /// The `is located ...` description, without addresses.
+    region: Option<&'a str>,
+}
+
+/// The candidate weakness class of a diagnostic under [`CWE_MAPPING`], where
+/// one fits without guessing. A buffer overflow is classified by its region
+/// unless the report shows a read, which is CWE-125 wherever the object lives.
+fn weakness(sanitizer: &str, kind: &str, placement: &Placement<'_>) -> Option<u32> {
+    let read = placement.access == Some(AccessKind::Read);
+    let region = placement.region.unwrap_or_default();
+    Some(match sanitizer {
+        "AddressSanitizer" => match kind {
+            "heap-buffer-overflow"
+            | "stack-buffer-overflow"
+            | "dynamic-stack-buffer-overflow"
+            | "global-buffer-overflow"
+            | "intra-object-overflow"
+            | "container-overflow"
+                if read =>
+            {
+                125
+            }
+            "stack-buffer-underflow" if read => 127,
+            "heap-buffer-overflow" => 122,
+            "stack-buffer-overflow" | "dynamic-stack-buffer-overflow" => 121,
+            "stack-buffer-underflow" => 124,
+            "global-buffer-overflow" | "intra-object-overflow" | "container-overflow" => 787,
+            "heap-use-after-free" => 416,
+            "stack-use-after-return" => 562,
+            "stack-use-after-scope" => 825,
+            "double-free" => 415,
+            "bad-free" if placement.on_stack || region.contains("global variable") => 590,
+            "bad-free" if region.contains("inside of") => 761,
+            "bad-free" => 763,
+            "alloc-dealloc-mismatch" | "new-delete-type-mismatch" | "free-size-mismatch" => 762,
+            "negative-size-param" => 195,
+            "allocation-size-too-big" | "out-of-memory" | "rss-limit-exceeded" => 789,
+            "calloc-overflow" | "reallocarray-overflow" | "pvalloc-overflow" => 190,
+            "stack-overflow" => 674,
+            "SEGV" if placement.null_page => 476,
+            "SEGV" | "BUS" | "wild-jump" | "unknown-crash" => 119,
+            "FPE" => 369,
+            "ABRT" => 617,
+            "initialization-order-fiasco" => 908,
+            "invalid-pointer-pair" => 469,
+            _ if kind.ends_with("-param-overlap") => 475,
+            _ if kind.starts_with("invalid-") && kind.ends_with("-alignment") => 628,
+            _ => return None,
+        },
+        "UndefinedBehaviorSanitizer" => match kind {
+            "signed-integer-overflow" | "unsigned-integer-overflow" => 190,
+            "integer-divide-by-zero" | "float-divide-by-zero" => 369,
+            "invalid-shift-base" | "invalid-shift-exponent" => 1335,
+            "null-pointer-use" | "invalid-null-argument" | "invalid-null-return" => 476,
+            "out-of-bounds-index" | "local-out-of-bounds" => 129,
+            "pointer-overflow" => 823,
+            "float-cast-overflow" => 681,
+            "implicit-integer-sign-change" => 195,
+            "dynamic-type-mismatch" | "cfi-bad-type" => 843,
+            "function-type-mismatch" => 686,
+            "misaligned-pointer-use"
+            | "alignment-assumption"
+            | "invalid-bool-load"
+            | "invalid-enum-load"
+            | "unreachable-call"
+            | "missing-return"
+            | "invalid-builtin-use"
+            | "non-positive-vla-index"
+            | "undefined-behavior" => 758,
+            _ if kind.starts_with("nullptr-") => 476,
+            _ if kind.starts_with("implicit-") && kind.ends_with("-truncation") => 197,
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn clip(text: &str, limit: usize) -> &str {
@@ -241,7 +318,8 @@ impl Resolver {
         }
         let mut names: Vec<(String, Option<String>)> = Vec::new();
         for file in context.files {
-            let (Some(name), Some(path)) = (file.file_name().and_then(|n| n.to_str()), file.to_str())
+            let (Some(name), Some(path)) =
+                (file.file_name().and_then(|n| n.to_str()), file.to_str())
             else {
                 continue;
             };
@@ -411,7 +489,11 @@ fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Posit
         }
     }
     // Any other absolute path.
-    if let Some(at) = tail.find(" /").map(|at| at + 1).or(tail.starts_with('/').then_some(0)) {
+    if let Some(at) = tail
+        .find(" /")
+        .map(|at| at + 1)
+        .or(tail.starts_with('/').then_some(0))
+    {
         if let Some(position) = split_location(&tail[at..]) {
             return (&tail[..at], Some(position));
         }
@@ -547,7 +629,19 @@ impl Draft {
     fn finish(self, summary: &str, resolver: &Resolver) -> Finding {
         let sanitizer = self.family.sanitizer;
         let summary = resolver.strip(summary.trim());
-        let kind = clip(summary.split_whitespace().next().unwrap_or("unknown"), 128).to_string();
+        // The kind is the summary's first word; anything else is not a kind.
+        let kind = summary
+            .split_whitespace()
+            .next()
+            .filter(|word| {
+                word.len() <= 128
+                    && word.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && word
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            })
+            .unwrap_or("unknown")
+            .to_string();
         let location = match self.opening {
             Some((file, line, column)) => Some(Location {
                 function: self.stack.first().and_then(|frame| frame.function.clone()),
@@ -569,6 +663,19 @@ impl Draft {
                     })
                 }),
         };
+        let cwe = weakness(
+            sanitizer,
+            &kind,
+            &Placement {
+                access: self.access.as_ref().map(|access| access.kind),
+                null_page: self.null_page,
+                on_stack: self
+                    .related
+                    .iter()
+                    .any(|stack| stack.label == "stack_frame"),
+                region: self.region.as_deref(),
+            },
+        );
         let description = if self.family.located_opening {
             Some(self.message)
         } else {
@@ -584,12 +691,7 @@ impl Draft {
             .filter(|text| !text.is_empty());
         Finding {
             sanitizer: sanitizer.into(),
-            cwe: weakness(
-                sanitizer,
-                &kind,
-                self.access.as_ref().map(|access| access.kind),
-                self.null_page,
-            ),
+            cwe,
             fingerprint: fingerprint(sanitizer, &kind, &self.stack),
             kind,
             summary: clip(&summary, 2048).to_string(),
@@ -703,7 +805,9 @@ mod tests {
         ] {
             assert!(has_fragment(text));
         }
-        assert!(!has_fragment("ordinary stderr\nwarning: nothing sanitary here\n"));
+        assert!(!has_fragment(
+            "ordinary stderr\nwarning: nothing sanitary here\n"
+        ));
         let asan = parse_in(
             "==1==ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: AddressSanitizer: heap-buffer-overflow a.c:2",
             "/s",
@@ -761,7 +865,10 @@ mod tests {
             );
             assert!(!finding.related[0].frames[0].in_project);
             assert_eq!(finding.related[0].frames[1].line, Some(27));
-            assert_eq!(&functions(&finding.related[1].frames)[..2], ["malloc", "main"]);
+            assert_eq!(
+                &functions(&finding.related[1].frames)[..2],
+                ["malloc", "main"]
+            );
             // No snapshot path survives in the structured part.
             let structured = serde_json::to_string(finding).unwrap();
             assert!(!structured.contains("/fixture/evidence"), "{structured}");
@@ -770,15 +877,24 @@ mod tests {
         assert_eq!(atos.location.as_ref().unwrap().column, None);
         assert_eq!(symbolizer.location.as_ref().unwrap().column, Some(12));
         assert_eq!(linux.location.as_ref().unwrap().column, Some(12));
-        assert_eq!(atos.summary, "heap-use-after-free faults.c:23 in read_after_free");
+        assert_eq!(
+            atos.summary,
+            "heap-use-after-free faults.c:23 in read_after_free"
+        );
         assert_eq!(
             linux.summary,
             "heap-use-after-free faults.c:23:12 in read_after_free"
         );
         // Frames without a function (Linux libc) keep their index and nothing invented.
         let unnamed = linux.stack.iter().find(|f| f.function.is_none()).unwrap();
-        assert_eq!((unnamed.index, &unnamed.file, unnamed.line), (2, &None, None));
-        assert_eq!(linux.stack.last().unwrap().function.as_deref(), Some("_start"));
+        assert_eq!(
+            (unnamed.index, &unnamed.file, unnamed.line),
+            (2, &None, None)
+        );
+        assert_eq!(
+            linux.stack.last().unwrap().function.as_deref(),
+            Some("_start")
+        );
         // The identity ignores addresses, lines, columns and the symbolizer.
         assert_eq!(atos.fingerprint, symbolizer.fingerprint);
         assert_eq!(atos.fingerprint, linux.fingerprint);
@@ -799,13 +915,22 @@ mod tests {
             ),
         ] {
             let write = one(write);
-            assert_eq!((write.kind.as_str(), write.cwe), ("heap-buffer-overflow", Some(787)));
+            assert_eq!(
+                (write.kind.as_str(), write.cwe),
+                ("heap-buffer-overflow", Some(787))
+            );
             assert_eq!(write.access.as_ref().unwrap().kind, AccessKind::Write);
-            assert_eq!(write.fingerprint, one(fixture!("linux-clang-18/heap-overflow-write")).fingerprint);
+            assert_eq!(
+                write.fingerprint,
+                one(fixture!("linux-clang-18/heap-overflow-write")).fingerprint
+            );
             assert_ne!(write.fingerprint, atos.fingerprint);
             let signed = one(signed);
             assert_eq!(signed.sanitizer, "UndefinedBehaviorSanitizer");
-            assert_eq!((signed.kind.as_str(), signed.cwe), ("signed-integer-overflow", Some(190)));
+            assert_eq!(
+                (signed.kind.as_str(), signed.cwe),
+                ("signed-integer-overflow", Some(190))
+            );
             assert_eq!(
                 signed.description.as_deref(),
                 Some("signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'")
@@ -821,7 +946,10 @@ mod tests {
             );
             assert_eq!(signed.summary, "signed-integer-overflow faults.c:49:20");
             assert_eq!(&functions(&signed.stack)[..2], ["add_one", "main"]);
-            assert_eq!(signed.fingerprint, one(fixture!("linux-clang-18/signed-overflow")).fingerprint);
+            assert_eq!(
+                signed.fingerprint,
+                one(fixture!("linux-clang-18/signed-overflow")).fingerprint
+            );
         }
     }
 
@@ -904,7 +1032,9 @@ mod tests {
         let stack = one(fixture!("apple-clang-21-atos/stack-overflow"));
         assert_eq!(
             stack.description.as_deref(),
-            Some("[32, 40) 'buffer' (line 31) <== Memory access at offset 40 overflows this variable")
+            Some(
+                "[32, 40) 'buffer' (line 31) <== Memory access at offset 40 overflows this variable"
+            )
         );
         assert_eq!(stack.related[0].label, "stack_frame");
         assert_eq!(stack.related[0].frames[0].line, Some(30));
@@ -925,14 +1055,48 @@ mod tests {
         assert_eq!(functions(&double.stack)[0], "free");
         assert_eq!(double.location.as_ref().unwrap().line, 27);
         // Classes are claimed only when the report supports them.
-        assert_eq!(weakness("AddressSanitizer", "heap-buffer-overflow", None, false), None);
-        assert_eq!(weakness("AddressSanitizer", "SEGV", Some(AccessKind::Read), false), None);
-        assert_eq!(weakness("AddressSanitizer", "stack-use-after-scope", None, false), Some(562));
-        assert_eq!(weakness("AddressSanitizer", "stack-use-after-return", None, false), Some(562));
-        assert_eq!(weakness("AddressSanitizer", "alloc-dealloc-mismatch", None, false), Some(762));
-        assert_eq!(weakness("UndefinedBehaviorSanitizer", "invalid-shift-base", None, false), Some(1335));
-        assert_eq!(weakness("UndefinedBehaviorSanitizer", "undefined-behavior", None, false), None);
-        assert_eq!(weakness("ThreadSanitizer", "double-free", None, false), None);
+        assert_eq!(
+            weakness("AddressSanitizer", "heap-buffer-overflow", None, false),
+            None
+        );
+        assert_eq!(
+            weakness("AddressSanitizer", "SEGV", Some(AccessKind::Read), false),
+            None
+        );
+        assert_eq!(
+            weakness("AddressSanitizer", "stack-use-after-scope", None, false),
+            Some(562)
+        );
+        assert_eq!(
+            weakness("AddressSanitizer", "stack-use-after-return", None, false),
+            Some(562)
+        );
+        assert_eq!(
+            weakness("AddressSanitizer", "alloc-dealloc-mismatch", None, false),
+            Some(762)
+        );
+        assert_eq!(
+            weakness(
+                "UndefinedBehaviorSanitizer",
+                "invalid-shift-base",
+                None,
+                false
+            ),
+            Some(1335)
+        );
+        assert_eq!(
+            weakness(
+                "UndefinedBehaviorSanitizer",
+                "undefined-behavior",
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            weakness("ThreadSanitizer", "double-free", None, false),
+            None
+        );
     }
 
     #[test]
@@ -954,9 +1118,17 @@ mod tests {
                 "start"
             ]
         );
-        assert!(finding.stack.iter().all(|f| !f.in_project && f.file.is_none()));
+        assert!(
+            finding
+                .stack
+                .iter()
+                .all(|f| !f.in_project && f.file.is_none())
+        );
         assert_eq!(finding.location, None);
-        assert_eq!(functions(&finding.related[0].frames), ["malloc", "main", "start"]);
+        assert_eq!(
+            functions(&finding.related[0].frames),
+            ["malloc", "main", "start"]
+        );
         // With no project frame, the top named frames identify the finding.
         assert_eq!(
             finding.fingerprint,
@@ -977,16 +1149,36 @@ mod tests {
         let parsed = |line: &str| frame(line, &resolver).unwrap();
         let named = |line: &str| {
             let frame = parsed(line);
-            (frame.function.unwrap_or_default(), frame.file, frame.line, frame.column, frame.in_project)
+            (
+                frame.function.unwrap_or_default(),
+                frame.file,
+                frame.line,
+                frame.column,
+                frame.in_project,
+            )
         };
         assert_eq!(
-            named("    #0 0x1 in ns::f(unsigned long, char const*) /store (old)/.evidence-1/project/src/my file.c:7:3"),
-            ("ns::f(unsigned long, char const*)".into(), Some("src/my file.c".into()), Some(7), Some(3), true)
+            named(
+                "    #0 0x1 in ns::f(unsigned long, char const*) /store (old)/.evidence-1/project/src/my file.c:7:3"
+            ),
+            (
+                "ns::f(unsigned long, char const*)".into(),
+                Some("src/my file.c".into()),
+                Some(7),
+                Some(3),
+                true
+            )
         );
         // A bare name is resolved only when it is unique among declared files.
         assert_eq!(
             named("    #1 0x1 in main my file.c:9"),
-            ("main".into(), Some("src/my file.c".into()), Some(9), None, true)
+            (
+                "main".into(),
+                Some("src/my file.c".into()),
+                Some(9),
+                None,
+                true
+            )
         );
         assert_eq!(
             named("    #1 0x1 in main util.c:9"),
@@ -995,7 +1187,13 @@ mod tests {
         // Paths outside the snapshot, including escapes from it, are not project files.
         assert_eq!(
             named("    #2 0x1 in g /usr/include/c++/v1/string view:12:5"),
-            ("g".into(), Some("/usr/include/c++/v1/string view".into()), Some(12), Some(5), false)
+            (
+                "g".into(),
+                Some("/usr/include/c++/v1/string view".into()),
+                Some(12),
+                Some(5),
+                false
+            )
         );
         assert!(!named("    #2 0x1 in g /store (old)/.evidence-1/project/../../secret.c:1:1").4);
         assert_eq!(
@@ -1006,17 +1204,37 @@ mod tests {
         // the module path or the function contains parentheses.
         for (line, function) in [
             ("    #3 0x1 in start+0x1b4c (dyld:arm64e+0x1fdfc)", "start"),
-            ("    #3 0x1 in malloc (/store (old)/.work-1/asan-ubsan/program+0xd3144) (BuildId: 9d7ea377)", "malloc"),
-            ("    #3 0x1 in (anonymous namespace)::run() (/opt/app (beta)/bin/tool:arm64+0x10)", "(anonymous namespace)::run()"),
-            ("    #3 0x1 in decltype(auto) (anonymous namespace)::f<int>(int) (/lib/x.so+0x1)", "decltype(auto) (anonymous namespace)::f<int>(int)"),
-            ("    #3 0x1 in operator+(A const&, A const&)+0x20 (/lib/x.so+0x1)", "operator+(A const&, A const&)"),
+            (
+                "    #3 0x1 in malloc (/store (old)/.work-1/asan-ubsan/program+0xd3144) (BuildId: 9d7ea377)",
+                "malloc",
+            ),
+            (
+                "    #3 0x1 in (anonymous namespace)::run() (/opt/app (beta)/bin/tool:arm64+0x10)",
+                "(anonymous namespace)::run()",
+            ),
+            (
+                "    #3 0x1 in decltype(auto) (anonymous namespace)::f<int>(int) (/lib/x.so+0x1)",
+                "decltype(auto) (anonymous namespace)::f<int>(int)",
+            ),
+            (
+                "    #3 0x1 in operator+(A const&, A const&)+0x20 (/lib/x.so+0x1)",
+                "operator+(A const&, A const&)",
+            ),
         ] {
             let frame = parsed(line);
             assert_eq!(frame.function.as_deref(), Some(function), "{line}");
-            assert_eq!((frame.file, frame.line, frame.in_project), (None, None, false));
+            assert_eq!(
+                (frame.file, frame.line, frame.in_project),
+                (None, None, false)
+            );
         }
-        let unnamed = parsed("    #4 0xffff935e84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833)");
-        assert_eq!((unnamed.index, unnamed.function, unnamed.file), (4, None, None));
+        let unnamed = parsed(
+            "    #4 0xffff935e84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833)",
+        );
+        assert_eq!(
+            (unnamed.index, unnamed.function, unnamed.file),
+            (4, None, None)
+        );
         assert_eq!(parsed("    #5 0x1 in ?? ??:0").function, None);
         // Not frames: no indentation, no index, no address, absurd numbers.
         for line in [
@@ -1045,15 +1263,30 @@ mod tests {
         let full = fixture!("linux-clang-18/use-after-free");
         let summary_at = full.find("SUMMARY:").unwrap();
         let marker_end = full.find("Sanitizer:").unwrap() + "Sanitizer:".len();
-        for cut in [0, 1, marker_end - 1, marker_end, 200, summary_at / 2, summary_at, summary_at + 8] {
-            let cut = (0..=cut).rev().find(|at| full.is_char_boundary(*at)).unwrap();
+        for cut in [
+            0,
+            1,
+            marker_end - 1,
+            marker_end,
+            200,
+            summary_at / 2,
+            summary_at,
+            summary_at + 8,
+        ] {
+            let cut = (0..=cut)
+                .rev()
+                .find(|at| full.is_char_boundary(*at))
+                .unwrap();
             let partial = &full[..cut];
-            assert!(parse_in(partial, "/fixture/evidence staging/project", &["faults.c"]).is_empty());
+            assert!(
+                parse_in(partial, "/fixture/evidence staging/project", &["faults.c"]).is_empty()
+            );
             assert_eq!(has_fragment(partial), cut >= marker_end, "cut at {cut}");
         }
 
         // Ten thousand frames: the stack is capped and the rest are skipped.
-        let mut deep = String::from("==1==ERROR: AddressSanitizer: stack-overflow on address 0x1\n");
+        let mut deep =
+            String::from("==1==ERROR: AddressSanitizer: stack-overflow on address 0x1\n");
         for index in 0..10_000 {
             deep.push_str(&format!("    #{index} 0x1 in recurse a.c:3\n"));
         }
@@ -1076,7 +1309,10 @@ mod tests {
         assert!(finding.description.as_ref().unwrap().len() <= 512);
         assert!(finding.stack[0].function.as_ref().unwrap().len() <= 512);
         // A marker hidden beyond the clip is not parsed, but is still a fragment.
-        let hidden = format!("{}==1==ERROR: AddressSanitizer: x\nSUMMARY: AddressSanitizer: x\n", " ".repeat(LINE_BYTES));
+        let hidden = format!(
+            "{}==1==ERROR: AddressSanitizer: x\nSUMMARY: AddressSanitizer: x\n",
+            " ".repeat(LINE_BYTES)
+        );
         assert!(parse_in(&hidden, "/s", &[]).is_empty());
         assert!(has_fragment(&hidden));
 
@@ -1087,7 +1323,10 @@ mod tests {
             "==1==ERROR: AddressSanitizer: a\n{}SUMMARY: AddressSanitizer: a\n",
             "freed by thread T0 here:\n    #0 0x1 in f a.c:1\n\n".repeat(50)
         );
-        assert_eq!(parse_in(&stacks, "/s", &["a.c"])[0].related.len(), RELATED_STACKS);
+        assert_eq!(
+            parse_in(&stacks, "/s", &["a.c"])[0].related.len(),
+            RELATED_STACKS
+        );
 
         // An interrupted report followed by a complete one: only the complete one counts.
         let restarted = "==1==ERROR: AddressSanitizer: heap-use-after-free\n    #0 0x1 in first a.c:1\n==1==ERROR: AddressSanitizer: double-free\n    #0 0x1 in second a.c:2\n\nSUMMARY: AddressSanitizer: double-free a.c:2 in second\n";
@@ -1163,7 +1402,13 @@ mod tests {
         );
         let id = fingerprint("AddressSanitizer", "double-free", &stack);
         assert_eq!(id.len(), 32);
-        assert!(id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
-        assert_ne!(id, fingerprint("AddressSanitizer", "heap-use-after-free", &stack));
+        assert!(
+            id.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+        assert_ne!(
+            id,
+            fingerprint("AddressSanitizer", "heap-use-after-free", &stack)
+        );
     }
 }

@@ -2,20 +2,23 @@
 //! run in, and the built-in controls that show the instruments were working.
 //!
 //! One row of the profile table ([`spec`]) defines a profile. To add one, fill
-//! in its row and add its control program under `src/controls/`.
+//! in its row, add its control program under `src/controls/`, and list the
+//! report families its runtime prints.
 use crate::{
     Result,
     config::{Catalog, Language, Limits, Target},
-    diagnostics::{self, SourceContext},
+    diagnostics::{self, Family, SourceContext},
     isolation::Isolation,
     process::{self, Invocation, ProcessResult, Termination},
     report::Staging,
-    toolchain::base_environment,
+    toolchain::{base_environment, sha256_of},
     trace::Trace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fs::OpenOptions,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -36,7 +39,8 @@ pub enum Profile {
 pub struct ControlSpec {
     /// The single argument passed to the control program.
     pub mode: &'static str,
-    /// The finding kind the instrument must report, or `None` for the clean run.
+    /// The finding kind the instrument must report, or `None` for the run
+    /// that must stay clean.
     pub expected: Option<&'static str>,
 }
 
@@ -44,12 +48,16 @@ struct Spec {
     name: &'static str,
     /// Why this build cannot run the profile, when it cannot.
     unsupported: Option<&'static str>,
-    /// Compiler flags that select and configure the instrument.
-    sanitize: &'static [&'static str],
+    /// The value of `-fsanitize=` for C and for C++.
+    sanitize: [&'static str; 2],
+    /// Further flags that configure the instrument.
+    flags: &'static [&'static str],
     /// Runtime options, in addition to the base environment.
     environment: &'static [(&'static str, &'static str)],
     /// Variables that receive the registered llvm-symbolizer path.
     symbolizer_variables: &'static [&'static str],
+    /// The report families the profile's runtimes print.
+    families: &'static [Family],
     control_source: &'static str,
     controls: &'static [ControlSpec],
 }
@@ -60,9 +68,11 @@ const fn unimplemented(name: &'static str) -> Spec {
     Spec {
         name,
         unsupported: Some(NOT_IMPLEMENTED),
-        sanitize: &[],
+        sanitize: ["", ""],
+        flags: &[],
         environment: &[],
         symbolizer_variables: &[],
+        families: &[],
         control_source: "",
         controls: &[],
     }
@@ -73,18 +83,28 @@ const fn spec(profile: Profile) -> Spec {
         Profile::AsanUbsan => Spec {
             name: "asan-ubsan",
             unsupported: None,
-            sanitize: &["-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
+            // Since Clang 21 `undefined` no longer includes `vptr`; without it
+            // a bad C++ downcast passes unnoticed.
+            sanitize: ["address,undefined", "address,undefined,vptr"],
+            flags: &[
+                "-fno-sanitize-recover=all",
+                "-fsanitize-address-use-after-return=always",
+            ],
+            // Common flags are process-global and the UBSan value wins, so
+            // both variables carry the same exit behaviour. The exit code
+            // only corroborates a report; the report text is the evidence.
             environment: &[
                 (
                     "ASAN_OPTIONS",
-                    "halt_on_error=1:abort_on_error=0:detect_leaks=0",
+                    "abort_on_error=0:halt_on_error=1:exitcode=97:detect_leaks=0:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_container_overflow=1:alloc_dealloc_mismatch=1:detect_odr_violation=2:allocator_may_return_null=0:handle_abort=1:handle_sigtrap=1:handle_sigill=1:handle_segv=1:handle_sigbus=1:handle_sigfpe=1:symbolize=1:log_to_syslog=0:color=never",
                 ),
                 (
                     "UBSAN_OPTIONS",
-                    "halt_on_error=1:print_stacktrace=1:report_error_type=1",
+                    "abort_on_error=0:halt_on_error=1:exitcode=97:print_stacktrace=1:report_error_type=1:symbolize=1:log_to_syslog=0:color=never",
                 ),
             ],
             symbolizer_variables: &["ASAN_SYMBOLIZER_PATH", "UBSAN_SYMBOLIZER_PATH"],
+            families: &[diagnostics::ADDRESS, diagnostics::UNDEFINED],
             control_source: include_str!("controls/asan-ubsan.c"),
             controls: &[
                 ControlSpec {
@@ -123,6 +143,11 @@ impl Profile {
     pub fn unsupported(self) -> Option<&'static str> {
         spec(self).unsupported
     }
+
+    /// The report families to look for in the output of this profile's runs.
+    pub fn families(self) -> &'static [Family] {
+        spec(self).families
+    }
 }
 
 impl std::fmt::Display for Profile {
@@ -148,9 +173,10 @@ pub struct ProfilePlan {
 }
 
 fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
-    let (driver, language) = match target.language {
-        Language::C => ("gcc", "c"),
-        Language::Cpp => ("g++", "c++"),
+    let spec = spec(profile);
+    let (driver, language, sanitize) = match target.language {
+        Language::C => ("gcc", "c", spec.sanitize[0]),
+        Language::Cpp => ("g++", "c++", spec.sanitize[1]),
     };
     let mut args = vec![
         // C++ driver mode selects both the standard library and the C++ UBSan
@@ -161,10 +187,13 @@ fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
         format!("-std={}", target.standard().flag()),
         "-O1".into(),
         "-g".into(),
+        // DWARF 4 keeps every supported symbolizer able to read the build.
+        "-gdwarf-4".into(),
         "-fno-omit-frame-pointer".into(),
         "-fno-optimize-sibling-calls".into(),
+        format!("-fsanitize={sanitize}"),
     ];
-    args.extend(spec(profile).sanitize.iter().map(|flag| flag.to_string()));
+    args.extend(spec.flags.iter().map(|flag| flag.to_string()));
     args.extend(["-fno-common", "-Wall", "-Wextra", "-Wpedantic"].map(String::from));
     args
 }
@@ -265,21 +294,112 @@ pub fn target_arguments(target: &Target, snapshot: &Path, program: &Path) -> Vec
 pub struct BuildRecord {
     pub arguments: Vec<String>,
     pub process: ProcessResult,
+    /// SHA-256 of the program the build produced. An observation of this
+    /// run: linked programs are not bit-reproducible, so it is never compared
+    /// across runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
+}
+
+/// A program this run built, pinned by content. A program under test runs
+/// with the user's permissions and could replace the executable that later
+/// cases run; [`BuiltProgram::verify`] is called before every use and once
+/// more before publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltProgram {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+impl BuiltProgram {
+    fn fingerprint(path: &Path) -> Result<String> {
+        // A link in place of the program is a replacement, not the program.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| e.to_string())
+            .and_then(sha256_of)
+    }
+
+    pub fn record(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            sha256: Self::fingerprint(path)
+                .map_err(|e| format!("fingerprinting the built program: {e}"))?,
+        })
+    }
+
+    /// Fails unless the file still has the content the build produced.
+    pub fn verify(&self) -> Result<()> {
+        match Self::fingerprint(&self.path) {
+            Ok(sha256) if sha256 == self.sha256 => Ok(()),
+            _ => Err("built program changed during execution; evidence was not published".into()),
+        }
+    }
+}
+
+/// One supervised compiler invocation that should produce `program`.
+pub struct Compile<'a> {
+    pub compiler: &'a Path,
+    /// Every argument, including the sources and `-o program`.
+    pub arguments: Vec<String>,
+    pub program: &'a Path,
+    pub cwd: &'a Path,
+    pub limits: &'a Limits,
+    pub isolation: &'a Isolation,
+    pub cancel: &'a AtomicBool,
+}
+
+/// Run the compiler and pin the program it produced. The program is `None`
+/// when the build failed or left no regular file behind.
+pub fn compile(
+    request: Compile<'_>,
+    trace: &mut Trace,
+) -> Result<(BuildRecord, Option<BuiltProgram>)> {
+    let process = process::execute(
+        Invocation {
+            program: request.compiler,
+            args: &request.arguments,
+            cwd: request.cwd,
+            stdin: None,
+            env: &base_environment(),
+            isolation: request.isolation,
+            timeout_ms: request.limits.build_timeout_ms,
+            output_bytes: request.limits.output_bytes,
+        },
+        request.cancel,
+    );
+    trace.process(&process)?;
+    let program = process
+        .succeeded()
+        .then(|| BuiltProgram::record(request.program).ok())
+        .flatten();
+    Ok((
+        BuildRecord {
+            arguments: request.arguments,
+            process,
+            program_sha256: program.as_ref().map(|program| program.sha256.clone()),
+        },
+        program,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStatus {
-    /// Every positive control was detected and the clean control stayed clean.
+    /// Every expected fault was reported and the clean run stayed clean.
     Verified,
     Failed,
 }
 
+/// One run of a profile's control program.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlRun {
     pub mode: String,
-    /// The finding kind that had to be reported; absent for the clean control.
+    /// The finding kind that had to be reported; absent for the run that had
+    /// to stay clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
     /// Finding kinds the instrument actually reported.
@@ -290,7 +410,7 @@ pub struct ControlRun {
     pub verified: bool,
 }
 
-/// Evidence that a profile's instruments detected a known fault, and stayed
+/// Evidence that a profile's instruments detected known faults, and stayed
 /// silent on a known-clean run, in this environment at the time of the check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,10 +419,44 @@ pub struct Controls {
     /// Evidence path of the control source that was compiled.
     pub source: PathBuf,
     pub build: BuildRecord,
-    pub positive: Vec<ControlRun>,
-    /// Absent only when the control could not be built or the run was cut short.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub negative: Option<ControlRun>,
+    /// One entry per control run, in the order they ran. Empty when the
+    /// control could not be built.
+    pub runs: Vec<ControlRun>,
+}
+
+impl ControlRun {
+    /// Whether the recorded facts support `verified`: the expected kind was
+    /// reported, or the clean run exited 0 without a report.
+    fn supported(&self) -> bool {
+        self.termination == Termination::Exited
+            && match &self.expected {
+                Some(kind) => self.observed.contains(kind),
+                None => self.exit_code == Some(0) && self.observed.is_empty(),
+            }
+    }
+}
+
+impl Controls {
+    /// The status the recorded runs support: the control was built, at least
+    /// one fault was reported, at least one clean run stayed clean, and no
+    /// run failed. A saved report must agree.
+    pub fn conclusion(&self) -> ControlStatus {
+        let positive = self
+            .runs
+            .iter()
+            .filter(|run| run.expected.is_some())
+            .count();
+        if self.build.process.succeeded()
+            && self.build.program_sha256.is_some()
+            && positive > 0
+            && positive < self.runs.len()
+            && self.runs.iter().all(|run| run.verified && run.supported())
+        {
+            ControlStatus::Verified
+        } else {
+            ControlStatus::Failed
+        }
+    }
 }
 
 /// The evidence path of a profile's control source.
@@ -339,23 +493,20 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
     arguments.push(source.to_string_lossy().into_owned());
     arguments.push("-o".into());
     arguments.push(program.to_string_lossy().into_owned());
-    let build = process::execute(
-        Invocation {
-            program: runner.compiler,
-            args: &arguments,
+    let (build, built) = compile(
+        Compile {
+            compiler: runner.compiler,
+            arguments,
+            program: &program,
             cwd: &directory,
-            stdin: None,
-            env: &base_environment(),
+            limits: runner.limits,
             isolation: runner.isolation,
-            timeout_ms: runner.limits.build_timeout_ms,
-            output_bytes: runner.limits.output_bytes,
+            cancel: runner.cancel,
         },
-        runner.cancel,
-    );
-    runner.trace.process(&build)?;
-    let mut positive = Vec::new();
-    let mut negative = None;
-    if build.succeeded() {
+        runner.trace,
+    )?;
+    let mut runs = Vec::new();
+    if let Some(built) = built {
         let environment = environment(plan);
         let files = [PathBuf::from(
             relative.file_name().expect("control file name"),
@@ -363,13 +514,13 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
         let context = SourceContext {
             snapshot: source.parent().expect("control directory"),
             files: &files,
-            program: &program,
         };
         for control in spec.controls {
+            built.verify()?;
             let args = vec![control.mode.to_string()];
             let run = process::execute(
                 Invocation {
-                    program: &program,
+                    program: &built.path,
                     args: &args,
                     cwd: &directory,
                     stdin: None,
@@ -381,20 +532,23 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                 runner.cancel,
             );
             runner.trace.process(&run)?;
-            let observed: Vec<String> = diagnostics::parse(&run.stderr, &context)
+            let observed: Vec<String> = diagnostics::parse(&run.stderr, &context, spec.families)
                 .into_iter()
                 .map(|finding| finding.kind)
                 .collect();
-            let exited = run.termination == Termination::Exited;
             let verified = match control.expected {
-                Some(kind) => exited && observed.iter().any(|seen| seen == kind),
+                // The report is the evidence; the exit code is not consulted.
+                Some(kind) => {
+                    run.termination == Termination::Exited
+                        && observed.iter().any(|seen| seen == kind)
+                }
                 None => {
                     run.succeeded()
                         && observed.is_empty()
                         && !diagnostics::has_fragment(&run.stderr)
                 }
             };
-            let record = ControlRun {
+            runs.push(ControlRun {
                 mode: control.mode.into(),
                 expected: control.expected.map(String::from),
                 observed,
@@ -402,37 +556,19 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                 exit_code: run.exit_code,
                 signal: run.signal,
                 verified,
-            };
-            match control.expected {
-                Some(_) => positive.push(record),
-                None => negative = Some(record),
-            }
+            });
         }
     }
-    let expected_positive = spec
-        .controls
-        .iter()
-        .filter(|control| control.expected.is_some())
-        .count();
-    let verified = build.succeeded()
-        && expected_positive > 0
-        && positive.len() == expected_positive
-        && positive.iter().all(|run| run.verified)
-        && negative.as_ref().is_some_and(|run| run.verified);
-    Ok(Controls {
-        status: if verified {
-            ControlStatus::Verified
-        } else {
-            ControlStatus::Failed
-        },
+    let mut controls = Controls {
+        status: ControlStatus::Failed,
         source: relative,
-        build: BuildRecord {
-            arguments,
-            process: build,
-        },
-        positive,
-        negative,
-    })
+        build,
+        runs,
+    };
+    if controls.runs.len() == spec.controls.len() {
+        controls.status = controls.conclusion();
+    }
+    Ok(controls)
 }
 
 #[cfg(test)]
@@ -455,6 +591,7 @@ mod tests {
             );
         }
         assert!(Profile::AsanUbsan.unsupported().is_none());
+        assert_eq!(Profile::AsanUbsan.families().len(), 2);
         for profile in [Profile::Tsan, Profile::Msan, Profile::Coverage] {
             assert_eq!(profile.unsupported(), Some(NOT_IMPLEMENTED));
         }
@@ -468,10 +605,13 @@ mod tests {
             if spec.unsupported.is_some() {
                 continue;
             }
-            assert!(!spec.control_source.is_empty());
+            assert!(!spec.control_source.is_empty() && !spec.families.is_empty());
             assert!(spec.controls.iter().any(|c| c.expected.is_some()));
             assert_eq!(
-                spec.controls.iter().filter(|c| c.expected.is_none()).count(),
+                spec.controls
+                    .iter()
+                    .filter(|c| c.expected.is_none())
+                    .count(),
                 1
             );
             // Each mode must be an argument the control source tests for.
@@ -484,6 +624,211 @@ mod tests {
                     control.mode
                 );
             }
+        }
+    }
+
+    fn target(language: &str, extra: serde_json::Value) -> Target {
+        let mut value = serde_json::json!({
+            "id": "t", "root": ".", "language": language, "sources": ["main.c"],
+            "cases": [{"id": "one"}]
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn catalog(tools: serde_json::Value) -> Catalog {
+        serde_json::from_value(serde_json::json!({
+            "schema": crate::config::SCHEMA_V2, "compiler": "/usr/bin/clang",
+            "tools": tools, "targets": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn asan_ubsan_plan_carries_the_documented_flags_and_environment() {
+        let plans = plan(
+            &target("c", serde_json::json!({"standard": "c99"})),
+            &catalog(serde_json::json!({})),
+        );
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].compile_args,
+            [
+                "--driver-mode=gcc",
+                "-x",
+                "c",
+                "-std=c99",
+                "-O1",
+                "-g",
+                "-gdwarf-4",
+                "-fno-omit-frame-pointer",
+                "-fno-optimize-sibling-calls",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fsanitize-address-use-after-return=always",
+                "-fno-common",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic"
+            ]
+        );
+        let keys: Vec<&str> = plans[0].runtime_env.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["ASAN_OPTIONS", "UBSAN_OPTIONS"]);
+        for (variable, options) in &plans[0].runtime_env {
+            for option in [
+                "abort_on_error=0",
+                "halt_on_error=1",
+                "exitcode=97",
+                "symbolize=1",
+                "log_to_syslog=0",
+                "color=never",
+            ] {
+                assert!(
+                    options.split(':').any(|set| set == option),
+                    "{variable} lacks {option}"
+                );
+            }
+        }
+        let asan: Vec<&str> = plans[0].runtime_env["ASAN_OPTIONS"].split(':').collect();
+        for option in [
+            "detect_leaks=0",
+            "detect_stack_use_after_return=1",
+            "strict_string_checks=1",
+            "alloc_dealloc_mismatch=1",
+            "handle_abort=1",
+            "handle_segv=1",
+        ] {
+            assert!(asan.contains(&option), "{option}");
+        }
+        let ubsan: Vec<&str> = plans[0].runtime_env["UBSAN_OPTIONS"].split(':').collect();
+        assert!(ubsan.contains(&"print_stacktrace=1") && ubsan.contains(&"report_error_type=1"));
+
+        // C++ adds vptr, which `undefined` stopped including in Clang 21.
+        let cpp = plan(
+            &target("cpp", serde_json::json!({})),
+            &catalog(serde_json::json!({})),
+        );
+        assert!(
+            cpp[0]
+                .compile_args
+                .contains(&"-fsanitize=address,undefined,vptr".to_string())
+        );
+        assert!(
+            cpp[0]
+                .compile_args
+                .contains(&"--driver-mode=g++".to_string())
+        );
+        assert!(cpp[0].compile_args.contains(&"-std=c++17".to_string()));
+    }
+
+    #[test]
+    fn a_registered_symbolizer_reaches_both_runtimes_and_counts_as_used() {
+        let target = target(
+            "c",
+            serde_json::json!({"profiles": ["asan-ubsan"], "optional_profiles": ["tsan"]}),
+        );
+        let without = catalog(serde_json::json!({}));
+        assert!(tools(&target, &without).is_empty());
+        let with = catalog(serde_json::json!({"llvm-symbolizer": "/opt/llvm/bin/llvm-symbolizer"}));
+        assert_eq!(tools(&target, &with), ["llvm-symbolizer"]);
+        let plans = plan(&target, &with);
+        for variable in ["ASAN_SYMBOLIZER_PATH", "UBSAN_SYMBOLIZER_PATH"] {
+            assert_eq!(
+                plans[0].runtime_env[variable],
+                "/opt/llvm/bin/llvm-symbolizer"
+            );
+        }
+        // An unsupported profile is planned, with its reason and nothing to run.
+        assert_eq!(
+            (plans[1].profile, plans[1].required),
+            (Profile::Tsan, false)
+        );
+        assert_eq!(plans[1].unsupported.as_deref(), Some(NOT_IMPLEMENTED));
+        assert!(plans[1].compile_args.is_empty() && plans[1].runtime_env.is_empty());
+        let environment = environment(&plans[0]);
+        assert_eq!(environment["LC_ALL"], "C");
+        assert!(environment.contains_key("ASAN_OPTIONS"));
+    }
+
+    #[test]
+    fn a_built_program_is_pinned_by_content_and_links_are_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("program");
+        std::fs::write(&path, b"original").unwrap();
+        let built = BuiltProgram::record(&path).unwrap();
+        assert_eq!(built.sha256, crate::digest(b"original"));
+        built.verify().unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+        let error = built.verify().unwrap_err();
+        assert_eq!(
+            error,
+            "built program changed during execution; evidence was not published"
+        );
+        // The same bytes behind a link are still a replacement.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(scratch.path().join("copy"), b"original").unwrap();
+        std::os::unix::fs::symlink("copy", &path).unwrap();
+        assert!(built.verify().is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(built.verify().is_err());
+        assert!(BuiltProgram::record(&path).is_err());
+    }
+
+    #[test]
+    fn control_conclusion_needs_a_built_program_and_every_run_verified() {
+        let run = |expected: Option<&str>, verified: bool| ControlRun {
+            mode: "m".into(),
+            expected: expected.map(String::from),
+            observed: expected.map(String::from).into_iter().collect(),
+            termination: Termination::Exited,
+            exit_code: Some(if expected.is_some() { 97 } else { 0 }),
+            signal: None,
+            verified,
+        };
+        let controls = |runs: Vec<ControlRun>, built: bool| Controls {
+            status: ControlStatus::Failed,
+            source: control_path(Profile::AsanUbsan),
+            build: BuildRecord {
+                arguments: Vec::new(),
+                process: serde_json::from_value(serde_json::json!({
+                    "termination": "exited", "exit_code": 0, "signal": null, "duration_ms": 1,
+                    "stdout": "", "stderr": "", "captured_bytes": 0, "output_truncated": false
+                }))
+                .unwrap(),
+                program_sha256: built.then(|| "0".repeat(64)),
+            },
+            runs,
+        };
+        let good = vec![run(Some("k"), true), run(None, true)];
+        assert_eq!(
+            controls(good.clone(), true).conclusion(),
+            ControlStatus::Verified
+        );
+        assert_eq!(controls(good, false).conclusion(), ControlStatus::Failed);
+        // A `verified` flag the recorded facts do not support counts for nothing.
+        let mut unreported = run(Some("k"), true);
+        unreported.observed.clear();
+        let mut noisy = run(None, true);
+        noisy.observed.push("k".into());
+        let mut nonzero = run(None, true);
+        nonzero.exit_code = Some(1);
+        let mut killed = run(Some("k"), true);
+        killed.termination = Termination::TimedOut;
+        for runs in [
+            vec![],
+            vec![run(Some("k"), true)],
+            vec![run(None, true)],
+            vec![run(Some("k"), false), run(None, true)],
+            vec![run(Some("k"), true), run(None, false)],
+            vec![unreported, run(None, true)],
+            vec![run(Some("k"), true), noisy],
+            vec![run(Some("k"), true), nonzero],
+            vec![killed, run(None, true)],
+        ] {
+            assert_eq!(controls(runs, true).conclusion(), ControlStatus::Failed);
         }
     }
 }

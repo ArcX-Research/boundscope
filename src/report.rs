@@ -1,5 +1,6 @@
-//! Saved evidence: the report format, the staging directory a run fills, and
-//! the store that publishes and re-verifies reports.
+//! Saved evidence: the report format, the staging directory a run fills, the
+//! store that publishes and re-verifies reports, and the lock that marks a
+//! run as live.
 use crate::{
     Result,
     checks::{ComparisonDetail, Evidence, Plan},
@@ -7,6 +8,7 @@ use crate::{
     digest,
     files::{Directory, rename_new},
     isolation::{IsolationFacts, Policy},
+    json,
     model::{Execution, OperationKind, Outcome},
     report_v1,
     toolchain::Toolchain,
@@ -15,10 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    ffi::CString,
+    fs::{self, File},
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 pub const SCHEMA: &str = "boundscope.report.v2";
@@ -46,6 +53,11 @@ pub struct Platform {
 
 /// Everything that decides what a run does, fixed before anything executes.
 /// A retest is accepted only when its definition has the same digest.
+///
+/// The digest covers the canonical JSON of the definition as it is stored
+/// ([`definition_digest`]), not a re-serialization of these types. A field
+/// added later must therefore be left out when it holds its default, so that
+/// existing definitions keep their digest and stay comparable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -57,11 +69,16 @@ pub struct Definition {
     pub isolation: Policy,
 }
 
+/// SHA-256 over the canonical form ([`json::canonical`]) of a definition
+/// value: its members sorted, nothing between tokens, integers only.
+pub fn definition_digest(definition: &Value) -> Result<String> {
+    json::canonical(definition).map(|bytes| digest(&bytes))
+}
+
 impl Definition {
+    /// The digest this definition has once it is stored.
     pub fn sha256(&self) -> Result<String> {
-        serde_json::to_vec(self)
-            .map(|bytes| digest(&bytes))
-            .map_err(|e| e.to_string())
+        definition_digest(&serde_json::to_value(self).map_err(|e| e.to_string())?)
     }
 }
 
@@ -125,13 +142,9 @@ pub fn valid_report_id(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-pub fn private_dir(path: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+/// Fails unless `path` is a real directory that only the current user can use.
+fn check_private(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     // geteuid reads the current effective user ID and has no pointer arguments.
     if !meta.is_dir()
         || meta.file_type().is_symlink()
@@ -144,6 +157,17 @@ pub fn private_dir(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Create `path` (and missing parents) as a private directory, or accept an
+/// existing one that already is private.
+pub fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    check_private(path)
 }
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -234,8 +258,10 @@ impl Staging {
     pub fn verify(&self) -> Result<()> {
         let evidence = Directory::open(self.path())?;
         for file in &self.files {
-            let bytes = evidence.read(&file.path, EVIDENCE_FILE_BYTES)?;
-            if bytes.len() != file.bytes || digest(&bytes) != file.sha256 {
+            let unchanged = evidence
+                .read(&file.path, EVIDENCE_FILE_BYTES)
+                .is_ok_and(|bytes| bytes.len() == file.bytes && digest(&bytes) == file.sha256);
+            if !unchanged {
                 return Err(
                     "source/input snapshot changed during execution; evidence was not published"
                         .into(),
@@ -274,8 +300,27 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Create the store if it does not exist yet. For operations that write:
+    /// check, retest and the MCP server.
+    pub fn create(path: &Path) -> Result<Self> {
         private_dir(path)?;
+        Ok(Self {
+            root: path.canonicalize().map_err(|e| e.to_string())?,
+        })
+    }
+
+    /// Open a store that already exists and create nothing. Commands that
+    /// only read use this, so a mistyped path is an error instead of an empty
+    /// store.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Err(error) = fs::symlink_metadata(path) {
+            return Err(if error.kind() == io::ErrorKind::NotFound {
+                format!("report store does not exist: {}", path.display())
+            } else {
+                format!("{}: {error}", path.display())
+            });
+        }
+        check_private(path)?;
         Ok(Self {
             root: path.canonicalize().map_err(|e| e.to_string())?,
         })
@@ -292,46 +337,62 @@ impl Store {
         }
     }
 
-    /// Load and verify a report of any supported format.
+    /// Load and verify a report of any supported format. Errors name the report.
     pub fn load_any(&self, id: &str) -> Result<Saved> {
         if !valid_report_id(id) {
             return Err("report ID must be 32 lowercase hexadecimal characters".into());
         }
-        let dir = Directory::open(&self.root)?.directory(Path::new(id))?;
-        let bytes = dir.read(Path::new("report.json"), REPORT_BYTES)?;
-        let header: Header =
-            serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved report: {e}"))?;
-        match header.schema.as_str() {
-            report_v1::SCHEMA => report_v1::load(&dir, id, &bytes).map(|r| Saved::V1(Box::new(r))),
-            SCHEMA => verify(&dir, id, &bytes).map(|r| Saved::V2(Box::new(r))),
-            _ => Err("saved report identity/schema mismatch".into()),
-        }
+        (|| {
+            let dir = Directory::open(&self.root)?.directory(Path::new(id))?;
+            let bytes = dir.read(Path::new("report.json"), REPORT_BYTES)?;
+            let header: Header =
+                serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved report: {e}"))?;
+            match header.schema.as_str() {
+                report_v1::SCHEMA => {
+                    report_v1::load(&dir, id, &bytes).map(|r| Saved::V1(Box::new(r)))
+                }
+                SCHEMA => verify(&dir, id, &bytes).map(|r| Saved::V2(Box::new(r))),
+                _ => Err("saved report identity/schema mismatch".into()),
+            }
+        })()
+        .map_err(|error: String| format!("report {id}: {error}"))
     }
 
+    /// The newest reports, one entry each: a summary, or `{id, error}` for a
+    /// report that cannot be read or verified. One damaged entry never hides
+    /// the others.
     pub fn list(&self, limit: usize) -> Result<Vec<Value>> {
         if !(1..=100).contains(&limit) {
             return Err("report list limit must be 1–100".into());
         }
         let mut candidates = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
+            let Ok(entry) = entry else { continue };
             let id = entry.file_name().to_string_lossy().into_owned();
-            if valid_report_id(&id) && entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            if valid_report_id(&id) {
                 // Keep only bounded metadata while selecting the newest reports.
-                let modified = fs::metadata(entry.path().join("report.json"))
-                    .and_then(|m| m.modified())
-                    .map_err(|e| format!("saved report {id}: {e}"))?;
+                // An entry without a readable report file sorts last and is
+                // reported as an error below.
+                let modified = fs::symlink_metadata(entry.path().join("report.json"))
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(UNIX_EPOCH);
                 candidates.push((modified, id));
                 candidates.sort_unstable_by(|a, b| b.cmp(a));
                 candidates.truncate(limit);
             }
         }
-        candidates
+        Ok(candidates
             .into_iter()
-            .map(|(_, id)| self.load_any(&id).map(|r| r.summary()))
-            .collect()
+            .map(|(_, id)| match self.load_any(&id) {
+                Ok(report) => report.summary(),
+                Err(error) => json!({"id": id, "error": error}),
+            })
+            .collect())
     }
 
+    /// Publish staged evidence under the report's ID without replacing
+    /// anything. The report is first read back and verified exactly as a
+    /// later reader would, so nothing is published that could not be loaded.
     pub fn publish(&self, staging: Staging, report: &Report) -> Result<()> {
         if !valid_report_id(&report.id) {
             return Err("invalid report identity for publication".into());
@@ -344,6 +405,8 @@ impl Store {
             return Err("report exceeds size limit".into());
         }
         write_private(&staging.path().join("report.json"), &bytes)?;
+        verify(&Directory::open(staging.path())?, &report.id, &bytes)
+            .map_err(|error| format!("report failed its own verification: {error}"))?;
         let destination = self.root.join(&report.id);
         rename_new(staging.path(), &destination)?;
         // The directory moved; dropping the guard only attempts to remove the old path.
@@ -353,18 +416,32 @@ impl Store {
 
 /// Parse a saved v2 report and check it against the evidence beside it.
 fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
+    // Duplicate keys would make the stored definition ambiguous.
+    let document = json::parse(bytes).map_err(|e| format!("invalid saved report: {e}"))?;
+    // The digest covers the definition exactly as stored. Only a definition
+    // that passes is interpreted.
+    let stated = document.get("definition_sha256").and_then(Value::as_str);
+    let computed = document
+        .get("definition")
+        .map(definition_digest)
+        .transpose()?;
+    if stated.is_none() || computed.as_deref() != stated {
+        return Err("saved target definition fingerprint mismatch".into());
+    }
     let report: Report =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid saved report: {e}"))?;
+        serde_json::from_value(document).map_err(|e| format!("invalid saved report: {e}"))?;
     if report.id != id || report.schema != SCHEMA {
         return Err("saved report identity/schema mismatch".into());
     }
     if report.trace_id != id {
         return Err("saved report trace identity mismatch".into());
     }
+    // The saved definition is not held to today's configuration rules: rules
+    // may tighten, and saved evidence must stay readable. Its paths are
+    // checked where they are used, by the descriptor-relative reads below.
     let definition = &report.definition;
-    definition.target.validate()?;
-    if definition.format != DEFINITION_FORMAT || definition.sha256()? != report.definition_sha256 {
-        return Err("saved target definition fingerprint mismatch".into());
+    if definition.format != DEFINITION_FORMAT {
+        return Err("saved definition format is not supported".into());
     }
     if definition.plan.operation() != definition.operation
         || report.evidence.operation() != definition.operation
@@ -404,4 +481,266 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
     }
     report.evidence.verify(&report)?;
     Ok(report)
+}
+
+/// Marks one traced run as live for as long as its supervisor exists.
+///
+/// The lock is a file `locks/<trace-id>.lock` in the store, held with an
+/// exclusive `flock`. The kernel releases the lock when the holding process
+/// ends for any reason, so a lock file nobody holds belongs to a dead run.
+/// The descriptor is close-on-exec: programs under test never hold it.
+pub struct RunLock {
+    /// Holds the lock; closing it releases the lock.
+    _file: File,
+    directory: Directory,
+    name: CString,
+}
+
+impl RunLock {
+    /// Take the lock for a new run. The lock file appears under its name only
+    /// once it is held, so an observer never sees a live run as abandoned.
+    pub fn acquire(store: &Store, trace_id: &str) -> Result<Self> {
+        if !valid_report_id(trace_id) {
+            return Err("trace ID must be 32 lowercase hexadecimal characters".into());
+        }
+        private_dir(&store.root.join("locks"))?;
+        let directory = Directory::open(&store.root)?.directory(Path::new("locks"))?;
+        let name = CString::new(format!("{trace_id}.lock")).map_err(|e| e.to_string())?;
+        let pending = CString::new(format!(".{trace_id}.pending")).map_err(|e| e.to_string())?;
+        let failed = |step: &str| format!("{step} run lock: {}", io::Error::last_os_error());
+        // directory is a live descriptor owned by this function and pending is
+        // NUL-terminated. O_EXCL|O_NOFOLLOW never opens an existing file or a
+        // link; the mode argument is read because O_CREAT is set.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                pending.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(failed("creating"));
+        }
+        // openat returned a new descriptor that nothing else owns.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // flock takes only the live descriptor; LOCK_NB makes it return
+        // instead of waiting. Nothing else can know the pending name.
+        let mut result =
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Ok(())
+            } else {
+                Err(failed("locking"))
+            };
+        if result.is_ok() {
+            // Both names are NUL-terminated and relative to the live directory
+            // descriptor. linkat refuses an existing name, so another run's
+            // lock is never replaced.
+            let linked = unsafe {
+                libc::linkat(
+                    directory.as_raw_fd(),
+                    pending.as_ptr(),
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    0,
+                )
+            };
+            if linked != 0 {
+                result = Err(failed("publishing"));
+            }
+        }
+        // Same descriptor and name as above; removes only the pending name.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), pending.as_ptr(), 0) };
+        result.map(|()| Self {
+            _file: file,
+            directory,
+            name,
+        })
+    }
+
+    /// Whether the run with this trace ID is still supervised, by this or any
+    /// other process. `false` means its lock is missing or nobody holds it.
+    pub fn is_live(store: &Store, trace_id: &str) -> io::Result<bool> {
+        if !valid_report_id(trace_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "trace ID must be 32 lowercase hexadecimal characters",
+            ));
+        }
+        let missing = |error: io::Error| match error.kind() {
+            io::ErrorKind::NotFound => Ok(false),
+            _ => Err(error),
+        };
+        let locks = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(store.root.join("locks"))
+        {
+            Ok(locks) => locks,
+            Err(error) => return missing(error),
+        };
+        let name = CString::new(format!("{trace_id}.lock"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // locks is a live descriptor and name is NUL-terminated. Nothing is
+        // created, and a link in place of the lock file is not followed.
+        let fd = unsafe {
+            libc::openat(
+                locks.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return missing(io::Error::last_os_error());
+        }
+        // openat returned a new descriptor that nothing else owns.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // A shared lock conflicts only with the supervisor's exclusive lock.
+        // LOCK_NB returns instead of waiting; closing `file` drops the shared
+        // lock again if it was granted.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::WouldBlock => Ok(true),
+            _ => Err(error),
+        }
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // Remove the name before the descriptor closes, so an observer sees a
+        // held lock or no lock. directory is live and name is NUL-terminated.
+        unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn run_lock_is_live_while_held_and_not_when_released_missing_or_stale() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
+        // Missing: no locks directory, then no lock file.
+        assert!(!RunLock::is_live(&store, ID).unwrap());
+        let lock = RunLock::acquire(&store, ID).unwrap();
+        let path = store.root.join("locks").join(format!("{ID}.lock"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Live: observed through a separate open file description, as another
+        // process would.
+        assert!(RunLock::is_live(&store, ID).unwrap());
+        assert!(
+            RunLock::is_live(&store, ID).unwrap(),
+            "observing must not take the lock"
+        );
+        let other = "f".repeat(32);
+        assert!(!RunLock::is_live(&store, &other).unwrap());
+        // A second supervisor cannot take the same run.
+        assert!(RunLock::acquire(&store, ID).is_err());
+        assert!(RunLock::is_live(&store, ID).unwrap());
+        // Only the lock file is left in the directory while the run is live.
+        let names: Vec<String> = fs::read_dir(store.root.join("locks"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [format!("{ID}.lock")]);
+        // Released: the name is gone.
+        drop(lock);
+        assert!(!path.exists());
+        assert!(!RunLock::is_live(&store, ID).unwrap());
+        // Stale: a lock file nobody holds, as left behind by a killed supervisor.
+        fs::write(&path, b"").unwrap();
+        assert!(!RunLock::is_live(&store, ID).unwrap());
+        // A link in place of a lock is not followed, and bad IDs are refused.
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), &path).unwrap();
+        assert!(RunLock::is_live(&store, ID).is_err());
+        assert!(RunLock::is_live(&store, "../x").is_err());
+        assert!(RunLock::acquire(&store, "../x").is_err());
+    }
+
+    #[test]
+    fn a_dead_supervisor_leaves_a_lock_that_reads_as_not_live() {
+        // The kernel drops a flock when its last descriptor closes, which is
+        // what happens when the supervising process dies.
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
+        let lock = RunLock::acquire(&store, ID).unwrap();
+        let path = store.root.join("locks").join(format!("{ID}.lock"));
+        // Leak the guard so that its Drop does not remove the name, then close
+        // the descriptor as process exit would.
+        let lock = std::mem::ManuallyDrop::new(lock);
+        assert!(RunLock::is_live(&store, ID).unwrap());
+        // The descriptor is owned by the leaked guard and closed exactly once.
+        unsafe { libc::close(lock._file.as_raw_fd()) };
+        assert!(path.exists());
+        assert!(!RunLock::is_live(&store, ID).unwrap());
+    }
+
+    #[test]
+    fn read_only_opening_never_creates_a_store() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("deep/store");
+        let error = Store::open(&missing).err().unwrap();
+        assert!(
+            error.starts_with("report store does not exist: "),
+            "{error}"
+        );
+        assert!(!scratch.path().join("deep").exists());
+        let created = Store::create(&missing).unwrap();
+        assert_eq!(Store::open(&missing).unwrap().root, created.root);
+        // A store that others can enter is refused by both.
+        fs::set_permissions(&missing, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Store::open(&missing).is_err() && Store::create(&missing).is_err());
+        let file = scratch.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(Store::open(&file).is_err());
+    }
+
+    #[test]
+    fn staging_keeps_a_manifest_and_refuses_escapes_replacement_and_oversize() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
+        let mut staging = Staging::create(&store).unwrap();
+        let path = staging
+            .capture(Path::new("project/a/b.c"), b"int x;")
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"int x;");
+        assert_eq!(
+            staging.files(),
+            [SnapshotFile {
+                path: "project/a/b.c".into(),
+                sha256: digest(b"int x;"),
+                bytes: 6
+            }]
+        );
+        for bad in ["../x", "/abs", "report.json", ""] {
+            assert!(staging.capture(Path::new(bad), b"").is_err(), "{bad}");
+        }
+        assert!(
+            staging
+                .capture(Path::new("project/a/b.c"), b"again")
+                .is_err()
+        );
+        assert!(
+            staging
+                .capture(Path::new("big"), &vec![0; EVIDENCE_FILE_BYTES + 1])
+                .is_err()
+        );
+        assert_eq!(staging.files().len(), 1);
+        staging.verify().unwrap();
+        fs::write(&path, b"int y;").unwrap();
+        assert!(staging.verify().unwrap_err().contains("snapshot changed"));
+        fs::remove_file(&path).unwrap();
+        assert!(staging.verify().unwrap_err().contains("snapshot changed"));
+    }
 }

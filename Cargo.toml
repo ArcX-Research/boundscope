@@ -26,3 +26,8 @@ path = "src/bin/boundscope.rs"
 [[bin]]
 name = "boundscope-mcp"
 path = "src/bin/boundscope-mcp.rs"
+
+# Every run fingerprints the compiler driver, which is over 100 MiB for Xcode.
+# Unoptimized hashing would dominate debug builds and the test suite.
+[profile.dev.package.sha2]
+opt-level = 3

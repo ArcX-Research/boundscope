@@ -14,6 +14,12 @@ use std::{
 
 pub struct Directory(File);
 
+impl AsRawFd for Directory {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
 impl Directory {
     pub fn open(path: &Path) -> Result<Self> {
         OpenOptions::new()

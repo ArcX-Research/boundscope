@@ -1,6 +1,11 @@
 //! Identity of the local tools a run depends on, and the environment its
 //! children receive. Tools are named by absolute path in the configuration;
 //! nothing is looked up through the caller's PATH.
+//!
+//! A registered compiler path is not always the compiler: on macOS
+//! `/usr/bin/clang` is a small shim that runs the driver of the selected
+//! Xcode, and package managers install links. The driver is therefore asked
+//! which executable it is, and that file is fingerprinted as well.
 use crate::{
     Result,
     isolation::Isolation,
@@ -27,8 +32,13 @@ pub const KNOWN_TOOLS: [&str; 5] = [
     "cbmc",
 ];
 
-const TOOL_BYTES: usize = 512 * 1024 * 1024;
+/// Largest executable that is fingerprinted.
+pub const TOOL_BYTES: u64 = 512 * 1024 * 1024;
+const PROBE_TIMEOUT_MS: u64 = 5000;
+const PROBE_OUTPUT_BYTES: usize = 16_384;
+const CHANGED: &str = "changed during execution; evidence was not published";
 
+/// A registered helper tool, such as `llvm-symbolizer`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Tool {
@@ -37,10 +47,31 @@ pub struct Tool {
     pub version: String,
 }
 
+/// The registered compiler and the driver executable it runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Compiler {
+    /// The path registered in the configuration.
+    pub path: PathBuf,
+    /// SHA-256 of the registered file, which may be a shim or a wrapper.
+    pub sha256: String,
+    /// Output of `--version`.
+    pub version: String,
+    /// The driver the registered path runs, from `-print-prog-name=clang`.
+    pub resolved_path: PathBuf,
+    /// SHA-256 of the resolved driver.
+    pub resolved_sha256: String,
+    /// The default target triple, from `-dumpmachine`.
+    pub target: String,
+    /// Where builtin headers and sanitizer runtimes come from, from
+    /// `-print-resource-dir`.
+    pub resource_dir: PathBuf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
-    pub compiler: Tool,
+    pub compiler: Compiler,
     /// Registered tools this operation used, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, Tool>,
@@ -59,75 +90,151 @@ pub fn base_environment() -> BTreeMap<String, String> {
     .collect()
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(|e| format!("tool: {e}"))?;
+/// SHA-256 of an opened regular file of at most [`TOOL_BYTES`], as lowercase
+/// hex. The caller chooses how the file is opened (for example without
+/// following a link).
+pub fn sha256_of(mut file: File) -> Result<String> {
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > TOOL_BYTES as u64 {
-        return Err("a registered tool must be a regular file no larger than 512 MiB".into());
+    if !meta.is_file() || meta.len() > TOOL_BYTES {
+        return Err("expected a regular file no larger than 512 MiB".into());
     }
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65_536];
-    let mut read = 0usize;
+    let mut buffer = vec![0u8; 1 << 16];
+    let mut read = 0u64;
     loop {
         let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
-        read += n;
+        read += n as u64;
         if read > TOOL_BYTES {
-            return Err("a registered tool grew beyond its size limit".into());
+            return Err("file grew beyond its size limit while it was read".into());
         }
         hasher.update(&buffer[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Ask a tool for its version under the supervisor and fingerprint its file.
-/// `require` is a lowercase word the version text must contain.
-fn identify(
-    path: &Path,
-    require: Option<&str>,
-    work: &Path,
-    isolation: &Isolation,
-    cancel: &AtomicBool,
-    trace: &mut Trace,
-) -> Result<Tool> {
-    let args = vec!["--version".into()];
-    let environment = base_environment();
-    let version = process::run(
-        Invocation {
-            program: path,
-            args: &args,
-            cwd: work,
-            stdin: None,
-            env: &environment,
-            isolation,
-            timeout_ms: 5000,
-            output_bytes: 16_384,
-        },
-        cancel,
-    )?;
-    trace.process(&version)?;
-    let identified = version.succeeded()
-        && !version.stdout.trim().is_empty()
-        && require.is_none_or(|word| version.stdout.to_ascii_lowercase().contains(word));
-    if !identified {
-        return Err(match require {
-            Some("clang") => format!(
-                "compiler must successfully identify itself as Clang ({}): {}",
-                version.termination, version.stderr
-            ),
-            _ => format!(
-                "registered tool did not report a version ({}): {}",
-                version.termination, version.stderr
-            ),
-        });
+fn sha256_path(path: &Path) -> Result<String> {
+    File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(sha256_of)
+        .map_err(|e| format!("fingerprinting {}: {e}", path.display()))
+}
+
+/// The supervised, bounded way this module asks a tool about itself.
+struct Probe<'a> {
+    work: &'a Path,
+    isolation: &'a Isolation,
+    cancel: &'a AtomicBool,
+    trace: &'a mut Trace,
+}
+
+impl Probe<'_> {
+    /// Standard output of `program argument`, or `None` when it did not
+    /// succeed. The process facts go to the trace either way.
+    fn ask(
+        &mut self,
+        program: &Path,
+        argument: &str,
+    ) -> Result<std::result::Result<String, String>> {
+        let args = vec![argument.to_string()];
+        let answer = process::run(
+            Invocation {
+                program,
+                args: &args,
+                cwd: self.work,
+                stdin: None,
+                env: &base_environment(),
+                isolation: self.isolation,
+                timeout_ms: PROBE_TIMEOUT_MS,
+                output_bytes: PROBE_OUTPUT_BYTES,
+            },
+            self.cancel,
+        )?;
+        self.trace.process(&answer)?;
+        Ok(if answer.succeeded() && !answer.stdout.trim().is_empty() {
+            Ok(answer.stdout.trim().to_string())
+        } else {
+            Err(format!(
+                "({}): {}",
+                answer.termination,
+                answer.stderr.trim()
+            ))
+        })
     }
-    Ok(Tool {
-        path: path.to_path_buf(),
-        sha256: sha256_file(path)?,
-        version: version.stdout.trim().into(),
-    })
+
+    /// An answer that must be one line naming an absolute path.
+    fn path(&mut self, program: &Path, argument: &str) -> Result<PathBuf> {
+        let answer = self
+            .ask(program, argument)?
+            .map_err(|failure| format!("compiler did not answer {argument} {failure}"))?;
+        let path = PathBuf::from(&answer);
+        if answer.contains('\n') || !path.is_absolute() {
+            return Err(format!(
+                "compiler did not answer {argument} with an absolute path"
+            ));
+        }
+        Ok(path)
+    }
+
+    fn compiler(&mut self, registered: &Path) -> Result<Compiler> {
+        let version = match self.ask(registered, "--version")? {
+            Ok(version) if version.to_ascii_lowercase().contains("clang") => version,
+            Ok(_) => {
+                return Err(
+                    "compiler must successfully identify itself as Clang (exited): its version does not name Clang"
+                        .into(),
+                );
+            }
+            Err(failure) => {
+                return Err(format!(
+                    "compiler must successfully identify itself as Clang {failure}"
+                ));
+            }
+        };
+        let resolved_path = self.path(registered, "-print-prog-name=clang")?;
+        let target = self
+            .ask(registered, "-dumpmachine")?
+            .ok()
+            .filter(|triple| !triple.contains(char::is_whitespace) && triple.len() <= 128)
+            .ok_or("compiler did not answer -dumpmachine with a target triple")?;
+        let resource_dir = self.path(registered, "-print-resource-dir")?;
+        let sha256 = sha256_path(registered)?;
+        let resolved_sha256 = if same_file(registered, &resolved_path) {
+            sha256.clone()
+        } else {
+            sha256_path(&resolved_path)?
+        };
+        Ok(Compiler {
+            path: registered.to_path_buf(),
+            sha256,
+            version,
+            resolved_path,
+            resolved_sha256,
+            target,
+            resource_dir,
+        })
+    }
+
+    fn tool(&mut self, name: &str, path: &Path) -> Result<Tool> {
+        let version = self.ask(path, "--version")?.map_err(|failure| {
+            format!("registered tool {name} did not report a version {failure}")
+        })?;
+        Ok(Tool {
+            path: path.to_path_buf(),
+            sha256: sha256_path(path)?,
+            version,
+        })
+    }
+}
+
+/// Whether two paths name one file once links are followed.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 impl Toolchain {
@@ -143,17 +250,97 @@ impl Toolchain {
         cancel: &AtomicBool,
         trace: &mut Trace,
     ) -> Result<Self> {
-        let compiler = identify(compiler, Some("clang"), work, isolation, cancel, trace)?;
+        let mut probe = Probe {
+            work,
+            isolation,
+            cancel,
+            trace,
+        };
+        let compiler = probe.compiler(compiler)?;
         let mut tools = BTreeMap::new();
         for name in used {
             let path = registered
                 .get(*name)
                 .ok_or_else(|| format!("tool {name} is not registered in the configuration"))?;
-            tools.insert(
-                (*name).to_string(),
-                identify(path, None, work, isolation, cancel, trace)?,
-            );
+            tools.insert((*name).to_string(), probe.tool(name, path)?);
         }
         Ok(Self { compiler, tools })
+    }
+
+    /// Fingerprint the same files again after they were used. A compiler or
+    /// tool that was replaced while the run was in progress means the saved
+    /// identity does not describe what produced the evidence.
+    pub fn verify_unchanged(&self) -> Result<()> {
+        let compiler = &self.compiler;
+        let registered = sha256_path(&compiler.path)?;
+        let resolved = if same_file(&compiler.path, &compiler.resolved_path) {
+            registered.clone()
+        } else {
+            sha256_path(&compiler.resolved_path)?
+        };
+        if registered != compiler.sha256 || resolved != compiler.resolved_sha256 {
+            return Err(format!("compiler {CHANGED}"));
+        }
+        for (name, tool) in &self.tools {
+            if sha256_path(&tool.path)? != tool.sha256 {
+                return Err(format!("registered tool {name} {CHANGED}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn fingerprints_are_bounded_to_regular_files_and_detect_replacement() {
+        let scratch = tempfile::tempdir().unwrap();
+        let tool = scratch.path().join("tool");
+        fs::write(&tool, b"first").unwrap();
+        assert_eq!(sha256_path(&tool).unwrap(), crate::digest(b"first"));
+        assert!(sha256_path(scratch.path()).is_err());
+        assert!(sha256_path(&scratch.path().join("missing")).is_err());
+        let identity = |sha256: String| Compiler {
+            path: tool.clone(),
+            sha256: sha256.clone(),
+            version: "clang".into(),
+            resolved_path: tool.clone(),
+            resolved_sha256: sha256,
+            target: "t".into(),
+            resource_dir: scratch.path().into(),
+        };
+        let mut toolchain = Toolchain {
+            compiler: identity(crate::digest(b"first")),
+            tools: BTreeMap::new(),
+        };
+        toolchain.verify_unchanged().unwrap();
+        toolchain.tools.insert(
+            "llvm-symbolizer".into(),
+            Tool {
+                path: tool.clone(),
+                sha256: crate::digest(b"other"),
+                version: "1".into(),
+            },
+        );
+        assert_eq!(
+            toolchain.verify_unchanged().unwrap_err(),
+            "registered tool llvm-symbolizer changed during execution; evidence was not published"
+        );
+        fs::write(&tool, b"second").unwrap();
+        assert_eq!(
+            toolchain.verify_unchanged().unwrap_err(),
+            "compiler changed during execution; evidence was not published"
+        );
+    }
+
+    #[test]
+    fn the_base_environment_is_fixed_and_minimal() {
+        let environment = base_environment();
+        let keys: Vec<&str> = environment.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["LANG", "LC_ALL", "PATH"]);
+        assert_eq!(environment["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin");
     }
 }

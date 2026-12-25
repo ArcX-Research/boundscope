@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
@@ -242,10 +242,7 @@ fn definition(value: &str) -> bool {
 impl Case {
     fn validate(&self) -> Result<()> {
         if self.args.len() > 16
-            || self
-                .args
-                .iter()
-                .any(|a| a.len() > 4096 || a.contains('\0'))
+            || self.args.iter().any(|a| a.len() > 4096 || a.contains('\0'))
             || self.stdin.len() > INLINE_INPUT_BYTES
         {
             return Err(format!(
@@ -303,6 +300,48 @@ impl Case {
 }
 
 impl Target {
+    /// Declared files are copied into the evidence directory, which may sit
+    /// on a case-insensitive volume (the macOS default). Paths that are one
+    /// name there, or where one file would have to be another's directory,
+    /// are refused here instead of failing halfway through a snapshot.
+    fn reject_folded_collisions(&self) -> Result<()> {
+        let fold = |path: &Path| path.to_string_lossy().to_ascii_lowercase();
+        let mut files: HashMap<String, &Path> = HashMap::new();
+        for path in self.sources.iter().chain(&self.headers) {
+            if let Some(other) = files.insert(fold(path), path) {
+                return Err(format!(
+                    "declared files {} and {} differ only by letter case; they would be one file on a case-insensitive volume",
+                    other.display(),
+                    path.display()
+                ));
+            }
+        }
+        let directories = self
+            .sources
+            .iter()
+            .chain(&self.headers)
+            .flat_map(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .map(move |dir| (dir, path.as_path()))
+            })
+            .chain(
+                self.include_dirs
+                    .iter()
+                    .flat_map(|path| path.ancestors().map(move |dir| (dir, path.as_path()))),
+            );
+        for (directory, within) in directories {
+            if let Some(file) = files.get(&fold(directory)) {
+                return Err(format!(
+                    "declared file {} is also a directory of {}",
+                    file.display(),
+                    within.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The language standard the target is compiled as.
     pub fn standard(&self) -> Standard {
         self.standard.unwrap_or(match self.language {
@@ -339,6 +378,7 @@ impl Target {
         for path in &self.include_dirs {
             relative_path(path)?;
         }
+        self.reject_folded_collisions()?;
         if self.standard().language() != self.language {
             return Err(format!(
                 "{}: standard {} does not belong to the target language",
@@ -391,11 +431,24 @@ impl Target {
                 ));
             }
         }
-        let mut cases = HashSet::new();
+        let mut cases: HashMap<String, &str> = HashMap::new();
         let mut inline_bytes = 0usize;
         for case in &self.cases {
-            if !identifier(&case.id) || !cases.insert(&case.id) {
+            if !identifier(&case.id) {
                 return Err("case IDs must be valid and unique".into());
+            }
+            // Case IDs name evidence files and working directories.
+            match cases.insert(case.id.to_ascii_lowercase(), &case.id) {
+                Some(other) if other == case.id => {
+                    return Err("case IDs must be valid and unique".into());
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "case IDs {other} and {} differ only by letter case; they would be one file on a case-insensitive volume",
+                        case.id
+                    ));
+                }
+                None => (),
             }
             case.validate()?;
             inline_bytes += case.inline_input()?.map_or(0, |bytes| bytes.len());
@@ -454,8 +507,8 @@ impl Catalog {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = read_bounded(path, CONFIG_BYTES)?;
         // Duplicate keys are rejected before any field is interpreted.
-        let document = crate::json::parse(&bytes)
-            .map_err(|e| format!("invalid target configuration: {e}"))?;
+        let document =
+            crate::json::parse(&bytes).map_err(|e| format!("invalid target configuration: {e}"))?;
         match document.get("schema").and_then(Value::as_str) {
             Some(SCHEMA_V1) => reject_v2_fields(&document)?,
             Some(SCHEMA_V2) => (),
@@ -614,7 +667,10 @@ mod tests {
                 "sources"
             ]
         );
-        assert_eq!(written["cases"][0], json!({"id":"one","args":[],"stdin":""}));
+        assert_eq!(
+            written["cases"][0],
+            json!({"id":"one","args":[],"stdin":""})
+        );
         let written = serde_json::to_value(&catalog).unwrap();
         assert!(written.get("tools").is_none() && written.get("isolation").is_none());
 
@@ -664,7 +720,10 @@ mod tests {
         let text = serde_json::to_string(&scratch.document(SCHEMA_V2)).unwrap();
         scratch.load_text(&text).unwrap();
         for (unique, duplicated) in [
-            ("\"language\":\"c\"", "\"language\":\"cpp\",\"language\":\"c\""),
+            (
+                "\"language\":\"c\"",
+                "\"language\":\"cpp\",\"language\":\"c\"",
+            ),
             ("\"id\":\"one\"", "\"id\":\"zero\",\"id\":\"one\""),
             ("\"targets\":", "\"compiler\":\"/bin/sh\",\"targets\":"),
         ] {
@@ -694,7 +753,10 @@ mod tests {
         let target = |d: &mut Value, field: &str, value: Value| d["targets"][0][field] = value;
 
         // Tools: known names and absolute files only.
-        rejected(&|d| d["tools"] = json!({"gdb": scratch.tool}), "unknown tool");
+        rejected(
+            &|d| d["tools"] = json!({"gdb": scratch.tool}),
+            "unknown tool",
+        );
         rejected(
             &|d| d["tools"] = json!({"cbmc": "relative/cbmc"}),
             "absolute path",
@@ -739,10 +801,7 @@ mod tests {
             &|d| target(d, "defines", json!([format!("A={}", "x".repeat(257))])),
             "defines",
         );
-        rejected(
-            &|d| target(d, "defines", json!(vec!["A"; 33])),
-            "defines",
-        );
+        rejected(&|d| target(d, "defines", json!(vec!["A"; 33])), "defines");
         let defined = accepted(&|d| {
             target(
                 d,
@@ -813,14 +872,21 @@ mod tests {
         rejected(&|d| target(d, "cases", json!([])), "1–64 cases");
 
         // Raised count limits still have an end.
-        let cases = |n: usize| -> Value { (0..n).map(|i| json!({"id": format!("c{i}")})).collect() };
+        let cases =
+            |n: usize| -> Value { (0..n).map(|i| json!({"id": format!("c{i}")})).collect() };
         accepted(&|d| target(d, "cases", cases(64)));
         rejected(&|d| target(d, "cases", cases(65)), "1–64 cases");
         let sources = |n: usize| -> Value { (0..n).map(|i| json!(format!("s{i}.c"))).collect() };
         accepted(&|d| target(d, "sources", sources(64)));
         rejected(&|d| target(d, "sources", sources(65)), "1–64 sources");
         rejected(
-            &|d| target(d, "headers", (0..256).map(|i| json!(format!("h{i}.h"))).collect()),
+            &|d| {
+                target(
+                    d,
+                    "headers",
+                    (0..256).map(|i| json!(format!("h{i}.h"))).collect(),
+                )
+            },
             "256 total files",
         );
         let targets = |n: usize| -> Value {
@@ -834,6 +900,52 @@ mod tests {
         };
         accepted(&|d| d["targets"] = targets(64));
         rejected(&|d| d["targets"] = targets(65), "1–64 targets");
+    }
+
+    #[test]
+    fn names_that_collide_on_a_case_insensitive_volume_are_rejected_by_name() {
+        let scratch = Scratch::new();
+        let base = scratch.document(SCHEMA_V2);
+        let error = |edit: &dyn Fn(&mut Value)| {
+            let mut document = base.clone();
+            edit(&mut document);
+            scratch.load(&document).unwrap_err()
+        };
+        let cases = error(&|d| d["targets"][0]["cases"] = json!([{"id": "a"}, {"id": "A"}]));
+        assert!(
+            cases.starts_with("case IDs a and A differ only by letter case"),
+            "{cases}"
+        );
+        let exact = error(&|d| d["targets"][0]["cases"] = json!([{"id": "a"}, {"id": "a"}]));
+        assert_eq!(exact, "case IDs must be valid and unique");
+        let files = error(&|d| {
+            d["targets"][0]["sources"] = json!(["main.c", "src/Parse.c"]);
+            d["targets"][0]["headers"] = json!(["SRC/parse.c"]);
+        });
+        assert!(
+            files.starts_with(
+                "declared files src/Parse.c and SRC/parse.c differ only by letter case"
+            ),
+            "{files}"
+        );
+        // One declared file cannot also be the directory of another, or an
+        // include directory, in either letter case.
+        let nested = error(&|d| d["targets"][0]["sources"] = json!(["main.c", "Main.c/part.c"]));
+        assert_eq!(
+            nested,
+            "declared file main.c is also a directory of Main.c/part.c"
+        );
+        let include = error(&|d| d["targets"][0]["include_dirs"] = json!(["MAIN.C"]));
+        assert_eq!(
+            include,
+            "declared file main.c is also a directory of MAIN.C"
+        );
+        // Names that differ by more than case, and shared directories, are fine.
+        let mut document = base.clone();
+        document["targets"][0]["sources"] = json!(["main.c", "src/a.c", "src/b.c"]);
+        document["targets"][0]["include_dirs"] = json!(["src", "include"]);
+        document["targets"][0]["cases"] = json!([{"id": "a"}, {"id": "a1"}, {"id": "A2"}]);
+        scratch.load(&document).unwrap();
     }
 
     #[test]
@@ -852,7 +964,10 @@ mod tests {
         };
 
         assert_eq!(input(json!({"id":"a"})).unwrap(), b"");
-        assert_eq!(input(json!({"id":"a","stdin":"text\n"})).unwrap(), b"text\n");
+        assert_eq!(
+            input(json!({"id":"a","stdin":"text\n"})).unwrap(),
+            b"text\n"
+        );
         // Bytes JSON text cannot carry: NUL, invalid UTF-8, no trailing newline.
         let binary = [0u8, 255, 254, b'\n', 0, 128];
         assert_eq!(
@@ -868,17 +983,29 @@ mod tests {
         );
 
         for (case, expect) in [
-            (json!({"id":"a","stdin":"x","stdin_base64":"eA=="}), "only one"),
-            (json!({"id":"a","stdin":"x","stdin_file":"inputs/seed.bin"}), "only one"),
+            (
+                json!({"id":"a","stdin":"x","stdin_base64":"eA=="}),
+                "only one",
+            ),
+            (
+                json!({"id":"a","stdin":"x","stdin_file":"inputs/seed.bin"}),
+                "only one",
+            ),
             (
                 json!({"id":"a","stdin_base64":"eA==","stdin_file":"inputs/seed.bin"}),
                 "only one",
             ),
-            (json!({"id":"a","stdin_base64":"not base64!"}), "not valid base64"),
+            (
+                json!({"id":"a","stdin_base64":"not base64!"}),
+                "not valid base64",
+            ),
             (json!({"id":"a","stdin_base64":"eA"}), "not valid base64"),
             (json!({"id":"a","stdin_file":"../seed.bin"}), "traversal"),
             (json!({"id":"a","stdin_file":"/etc/hosts"}), "traversal"),
-            (json!({"id":"a","stdin":"x".repeat(INLINE_INPUT_BYTES + 1)}), "limits"),
+            (
+                json!({"id":"a","stdin":"x".repeat(INLINE_INPUT_BYTES + 1)}),
+                "limits",
+            ),
         ] {
             let error = with_case(case).unwrap_err();
             assert!(error.contains(expect), "expected {expect:?} in {error:?}");

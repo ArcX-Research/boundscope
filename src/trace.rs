@@ -187,6 +187,10 @@ pub struct Trace {
     started: Instant,
     sequence: usize,
     bytes: usize,
+    /// A write or sync failed. The file may end in a partial record, so
+    /// nothing is appended after it: readers then see an unfinished trace
+    /// with an incomplete tail instead of a corrupt one.
+    poisoned: bool,
     phase: Phase,
     profile: Option<Profile>,
     case_index: Option<usize>,
@@ -201,13 +205,19 @@ impl Trace {
             .and_then(|mut f| f.read_exact(&mut random))
             .map_err(|e| e.to_string())?;
         let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let temporary = tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?;
+        // O_APPEND: every record lands at the end of the file, whatever else
+        // happened to the file offset.
+        let temporary = tempfile::Builder::new()
+            .append(true)
+            .tempfile_in(&directory)
+            .map_err(|e| e.to_string())?;
         let mut trace = Self {
             id,
             file: temporary.as_file().try_clone().map_err(|e| e.to_string())?,
             started: Instant::now(),
             sequence: 0,
             bytes: 0,
+            poisoned: false,
             phase: Phase::Configuration,
             profile: None,
             case_index: None,
@@ -241,13 +251,20 @@ impl Trace {
         };
         let mut bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
+        if self.poisoned {
+            return Err("execution trace was closed by an earlier write failure".into());
+        }
         if self.sequence >= EVENT_LIMIT || self.bytes + bytes.len() > TRACE_BYTES {
             return Err("execution trace exceeds its bounds".into());
         }
-        self.file
+        if let Err(error) = self
+            .file
             .write_all(&bytes)
             .and_then(|()| self.file.sync_all())
-            .map_err(|e| format!("saving execution trace: {e}"))?;
+        {
+            self.poisoned = true;
+            return Err(format!("saving execution trace: {error}"));
+        }
         self.bytes += bytes.len();
         self.sequence += 1;
         Ok(())
@@ -300,10 +317,15 @@ impl Trace {
     }
 }
 
+/// Load and check one trace. Errors name the trace.
 pub fn load(store: &Store, id: &str) -> Result<TraceView> {
     if !valid_report_id(id) {
         return Err("trace ID must be 32 lowercase hexadecimal characters".into());
     }
+    read(store, id).map_err(|error| format!("trace {id}: {error}"))
+}
+
+fn read(store: &Store, id: &str) -> Result<TraceView> {
     let root = Directory::open(&store.root)?.directory(Path::new("traces"))?;
     let bytes = root.read(Path::new(&format!("{id}.jsonl")), TRACE_BYTES)?;
     let complete_len = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
@@ -369,6 +391,9 @@ pub fn load(store: &Store, id: &str) -> Result<TraceView> {
     })
 }
 
+/// The traces with the newest activity, one entry each: a summary, or
+/// `{id, error}` for a trace that cannot be read. One damaged entry never
+/// hides the others.
 pub fn list(store: &Store, limit: usize) -> Result<Vec<serde_json::Value>> {
     if !(1..=100).contains(&limit) {
         return Err("trace list limit must be 1–100".into());
@@ -383,22 +408,26 @@ pub fn list(store: &Store, limit: usize) -> Result<Vec<serde_json::Value>> {
     Directory::open(&directory)?;
     let mut candidates = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(id) = name.strip_suffix(".jsonl").filter(|id| valid_report_id(id)) {
-            let meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
-            if !meta.is_file() {
-                return Err("trace entry must be a regular file".into());
-            }
-            candidates.push((meta.modified().map_err(|e| e.to_string())?, id.to_string()));
+            // An entry whose time cannot be read sorts last; loading it below
+            // reports what is wrong with it.
+            let modified = fs::symlink_metadata(entry.path())
+                .and_then(|meta| meta.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((modified, id.to_string()));
             candidates.sort_unstable_by(|a, b| b.cmp(a));
             candidates.truncate(limit);
         }
     }
-    candidates
+    Ok(candidates
         .into_iter()
-        .map(|(_, id)| load(store, &id).map(|t| t.summary()))
-        .collect()
+        .map(|(_, id)| match load(store, &id) {
+            Ok(trace) => trace.summary(),
+            Err(error) => serde_json::json!({"id": id, "error": error}),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -409,7 +438,7 @@ mod tests {
     #[test]
     fn trace_reads_handle_interrupted_tail_and_reject_corruption_links_and_oversize() {
         let scratch = tempfile::tempdir().unwrap();
-        let store = Store::open(&scratch.path().join("store")).unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
         assert!(list(&store, 20).unwrap().is_empty());
         let mut trace = Trace::start(&store, Operation::Check).unwrap();
         trace.phase(Phase::Snapshot, None).unwrap();
@@ -449,16 +478,84 @@ mod tests {
         fs::write(&outside, original).unwrap();
         symlink(&outside, &path).unwrap();
         assert!(load(&store, &trace.id).is_err());
-        assert!(list(&store, 20).is_err());
+        // A damaged entry is reported by ID and does not hide a good one.
+        let good = Trace::start(&store, Operation::Check).unwrap();
+        let listed = list(&store, 20).unwrap();
+        assert_eq!(listed.len(), 2);
+        let damaged = listed
+            .iter()
+            .find(|entry| entry["id"] == trace.id.as_str())
+            .unwrap();
+        assert!(
+            damaged["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("trace {}: ", trace.id)),
+            "{damaged}"
+        );
+        assert!(damaged.get("trace_id").is_none());
+        let intact = listed
+            .iter()
+            .find(|entry| entry["trace_id"] == good.id.as_str())
+            .unwrap();
+        assert_eq!(intact["state"], "unfinished");
+        assert!(intact.get("error").is_none());
         assert!(load(&store, "../private").is_err());
         assert!(list(&store, 0).is_err());
         assert!(list(&store, 101).is_err());
     }
 
     #[test]
+    fn a_failed_write_closes_the_trace_instead_of_corrupting_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
+        let mut trace = Trace::start(&store, Operation::Check).unwrap();
+        trace.phase(Phase::Configuration, None).unwrap();
+        let path = store
+            .root
+            .join("traces")
+            .join(format!("{}.jsonl", trace.id));
+        let committed = fs::read(&path).unwrap();
+        // Inject a write failure: a descriptor that is not open for writing.
+        let writable = std::mem::replace(&mut trace.file, File::open(&path).unwrap());
+        let error = trace.phase(Phase::Build, None).unwrap_err();
+        assert!(error.starts_with("saving execution trace: "), "{error}");
+        // The fault is gone, but the trace stays closed: an append after a
+        // possibly partial record would make the file unreadable.
+        trace.file = writable;
+        for attempt in [trace.phase(Phase::Build, None), trace.failed(false)] {
+            assert_eq!(
+                attempt.unwrap_err(),
+                "execution trace was closed by an earlier write failure"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        let view = load(&store, &trace.id).unwrap();
+        assert_eq!((view.state, view.events.len()), ("unfinished", 2));
+        // A partial record left by the failure reads as an incomplete tail.
+        let mut partial = committed.clone();
+        partial.extend_from_slice(b"{\"schema\":\"boundscope.trace-event.v2\",\"t");
+        fs::write(&path, partial).unwrap();
+        let view = load(&store, &trace.id).unwrap();
+        assert!(view.incomplete_tail && view.state == "unfinished");
+    }
+
+    #[test]
+    fn records_are_appended_even_if_the_file_offset_moved() {
+        use std::io::{Seek, SeekFrom};
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
+        let mut trace = Trace::start(&store, Operation::Check).unwrap();
+        trace.file.seek(SeekFrom::Start(0)).unwrap();
+        trace.phase(Phase::Build, None).unwrap();
+        let view = load(&store, &trace.id).unwrap();
+        assert_eq!(view.events.len(), 2);
+    }
+
+    #[test]
     fn trace_writer_stops_at_a_fixed_event_bound() {
         let scratch = tempfile::tempdir().unwrap();
-        let store = Store::open(&scratch.path().join("store")).unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
         let mut trace = Trace::start(&store, Operation::Check).unwrap();
         for _ in 1..EVENT_LIMIT {
             trace.phase(Phase::Build, None).unwrap();
@@ -466,16 +563,21 @@ mod tests {
         assert!(trace.phase(Phase::Build, None).is_err());
         let view = load(&store, &trace.id).unwrap();
         assert_eq!(view.events.len(), EVENT_LIMIT);
-        let size = fs::metadata(store.root.join("traces").join(format!("{}.jsonl", trace.id)))
-            .unwrap()
-            .len() as usize;
+        let size = fs::metadata(
+            store
+                .root
+                .join("traces")
+                .join(format!("{}.jsonl", trace.id)),
+        )
+        .unwrap()
+        .len() as usize;
         assert!(size <= TRACE_BYTES, "{size}");
     }
 
     #[test]
     fn v2_events_carry_only_typed_facts_and_read_back() {
         let scratch = tempfile::tempdir().unwrap();
-        let store = Store::open(&scratch.path().join("store")).unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
         let mut trace = Trace::start(&store, Operation::Retest).unwrap();
         trace.resolved(OperationKind::Check, true).unwrap();
         trace.profile(Some(Profile::AsanUbsan));
@@ -527,7 +629,10 @@ mod tests {
             "proof",
             "coverage",
         ] {
-            assert!(serde_json::from_value::<Phase>(phase.into()).is_ok(), "{phase}");
+            assert!(
+                serde_json::from_value::<Phase>(phase.into()).is_ok(),
+                "{phase}"
+            );
         }
         assert!(serde_json::from_value::<Phase>("shell".into()).is_err());
     }
@@ -535,7 +640,7 @@ mod tests {
     #[test]
     fn v1_traces_still_load_and_schemas_do_not_mix() {
         let scratch = tempfile::tempdir().unwrap();
-        let store = Store::open(&scratch.path().join("store")).unwrap();
+        let store = Store::create(&scratch.path().join("store")).unwrap();
         private_dir(&store.root.join("traces")).unwrap();
         let id = "0123456789abcdef0123456789abcdef";
         let path = store.root.join("traces").join(format!("{id}.jsonl"));
@@ -579,10 +684,18 @@ mod tests {
             r#"{"event":"phase_started","phase":"build","profile":"asan-ubsan","case_index":null}"#,
         ] {
             rejected([line(SCHEMA_V1, 0, started), line(SCHEMA_V1, 1, detail)].concat());
-            fs::write(&path, [line(SCHEMA, 0, started), line(SCHEMA, 1, detail)].concat()).unwrap();
+            fs::write(
+                &path,
+                [line(SCHEMA, 0, started), line(SCHEMA, 1, detail)].concat(),
+            )
+            .unwrap();
             load(&store, id).unwrap();
         }
-        rejected(line(SCHEMA_V1, 0, &started.replace("\"check\"", "\"analyze\"")));
+        rejected(line(
+            SCHEMA_V1,
+            0,
+            &started.replace("\"check\"", "\"analyze\""),
+        ));
         rejected(line("boundscope.trace-event.v3", 0, started));
         // Untyped additions are refused in both schemas.
         rejected([

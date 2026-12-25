@@ -163,10 +163,7 @@ mod tests {
             (CaseStatus::ExecutionFailed, "execution_failed"),
             (CaseStatus::TimedOut, "timed_out"),
             (CaseStatus::OutputLimit, "output_limit"),
-            (
-                CaseStatus::DescendantsTerminated,
-                "descendants_terminated",
-            ),
+            (CaseStatus::DescendantsTerminated, "descendants_terminated"),
             (CaseStatus::OutputIncomplete, "output_incomplete"),
             (CaseStatus::SupervisorError, "supervisor_error"),
             (CaseStatus::Cancelled, "cancelled"),

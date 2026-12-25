@@ -1,6 +1,12 @@
-use boundscope::{Result, engine::Engine, report::Store, trace};
+use boundscope::{
+    Result,
+    engine::{self, Engine},
+    report::Store,
+    trace,
+};
 use clap::{Parser, Subcommand};
 use std::{
+    io::Write,
     path::PathBuf,
     sync::{
         Arc,
@@ -26,8 +32,10 @@ struct Args {
 enum Action {
     /// Review registered programs, inputs and execution limits.
     ListTargets,
-    /// Compile and run a trusted registered target with ASan and UBSan.
+    /// Compile and run a trusted registered target under its sanitizer profiles.
     Check { target: String },
+    /// Analyze a registered target's source without executing it.
+    Analyze { target: String },
     /// Run the original definition against current source; preserve the baseline.
     Retest { report_id: String },
     /// Inspect a saved report and verify its source/input fingerprints.
@@ -46,61 +54,57 @@ enum Action {
     },
 }
 
-fn execute(args: Args, cancel: &AtomicBool) -> Result<i32> {
-    let (value, exit) = match args.command {
+/// Run one command. Commands that only read open an existing store and never
+/// create one; commands that execute create it.
+fn execute(args: Args, cancel: &AtomicBool) -> Result<(serde_json::Value, i32)> {
+    let json = |value: &dyn erased::Json| value.to_json();
+    Ok(match args.command {
+        Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
         Action::Trace { trace_id } => (
-            serde_json::to_value(trace::load(&Store::open(&args.store)?, &trace_id)?)
-                .map_err(|e| e.to_string())?,
+            json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,
             0,
         ),
         Action::ListTraces { limit } => (
-            serde_json::json!({"traces":trace::list(&Store::open(&args.store)?, limit)?}),
+            serde_json::json!({"traces": trace::list(&Store::open(&args.store)?, limit)?}),
             0,
         ),
-        Action::Report { report_id } => (
-            serde_json::to_value(Store::open(&args.store)?.load(&report_id)?)
-                .map_err(|e| e.to_string())?,
-            0,
-        ),
-        Action::ListReports { limit } => (
-            serde_json::json!({"reports":Store::open(&args.store)?.list(limit)?}),
-            0,
-        ),
-        action => {
-            let engine = Engine::new(args.config, args.store)?;
-            match action {
-                Action::ListTargets => (engine.list_targets()?, 0),
-                Action::Check { target } => {
-                    eprintln!(
-                        "Building and checking the registered target; Ctrl-C cancels the active process group."
-                    );
-                    let report = engine.check(&target, cancel)?;
-                    let code = match report.outcome.as_str() {
-                        "no_errors_observed" => 0,
-                        "findings_observed" => 1,
-                        _ => 2,
-                    };
-                    (report.summary(), code)
-                }
-                Action::Retest { report_id } => {
-                    eprintln!("Retesting against current source; the baseline stays unchanged.");
-                    let report = engine.retest(&report_id, cancel)?;
-                    let code = match report.outcome.as_str() {
-                        "no_errors_observed" => 0,
-                        "findings_observed" => 1,
-                        _ => 2,
-                    };
-                    (report.summary(), code)
-                }
-                _ => unreachable!(),
-            }
+        Action::Report { report_id } => {
+            (json(&Store::open(&args.store)?.load_any(&report_id)?)?, 0)
         }
-    };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-    );
-    Ok(exit)
+        Action::ListReports { limit } => (
+            serde_json::json!({"reports": Store::open(&args.store)?.list(limit)?}),
+            0,
+        ),
+        Action::Check { target } => {
+            eprintln!(
+                "Building and checking the registered target; Ctrl-C cancels the active process group."
+            );
+            let report = Engine::new(args.config, args.store)?.check(&target, cancel)?;
+            (report.summary(), report.outcome.exit_code())
+        }
+        Action::Analyze { target } => {
+            let report = Engine::new(args.config, args.store)?.analyze(&target, cancel)?;
+            (report.summary(), report.outcome.exit_code())
+        }
+        Action::Retest { report_id } => {
+            eprintln!("Retesting against current source; the baseline stays unchanged.");
+            let report = Engine::new(args.config, args.store)?.retest(&report_id, cancel)?;
+            (report.summary(), report.outcome.exit_code())
+        }
+    })
+}
+
+mod erased {
+    /// Any serializable result, turned into a JSON value with a text error.
+    pub trait Json {
+        fn to_json(&self) -> boundscope::Result<serde_json::Value>;
+    }
+
+    impl<T: serde::Serialize> Json for T {
+        fn to_json(&self) -> boundscope::Result<serde_json::Value> {
+            serde_json::to_value(self).map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn main() {
@@ -112,7 +116,16 @@ fn main() {
         std::process::exit(2);
     }
     let exit = match execute(args, &cancel) {
-        Ok(code) => code,
+        Ok((value, code)) => {
+            // The result of the work is already decided and saved. A reader
+            // that went away must not turn it into a crash or another code.
+            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+            let mut out = std::io::stdout().lock();
+            if let Err(error) = writeln!(out, "{text}").and_then(|()| out.flush()) {
+                eprintln!("boundscope: could not write the result to standard output: {error}");
+            }
+            code
+        }
         Err(error) => {
             eprintln!("boundscope: {error}");
             2
