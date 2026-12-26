@@ -1,0 +1,164 @@
+{
+  "schema": "boundscope.report.v1",
+  "id": "7db2bd171aaf8ec68493eb21eb989bfc",
+  "trace_id": "7db2bd171aaf8ec68493eb21eb989bfc",
+  "created_unix_ms": 1798145703946,
+  "tool_version": "0.1.0",
+  "os": "linux",
+  "architecture": "aarch64",
+  "target": {
+    "id": "buffer-demo",
+    "root": "/tmp/fixture",
+    "language": "c",
+    "sources": [
+      "buffer.c"
+    ],
+    "headers": [],
+    "include_dirs": [],
+    "cases": [
+      {
+        "id": "within-bounds",
+        "args": [
+          "3"
+        ],
+        "stdin": ""
+      },
+      {
+        "id": "boundary",
+        "args": [
+          "4"
+        ],
+        "stdin": ""
+      }
+    ],
+    "limits": {
+      "build_timeout_ms": 30000,
+      "test_timeout_ms": 5000,
+      "output_bytes": 65536
+    }
+  },
+  "compiler": {
+    "path": "/usr/bin/clang",
+    "sha256": "6d99f6207153b8b2063ace5d2a6177debaf6a6b6f31649e03afac07b98ba0b4d",
+    "version": "Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: aarch64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin"
+  },
+  "configuration_sha256": "d7b0c54bc05d26ca8b02d25b2157241e61b369bb8cd2b796bcba9289373a4069",
+  "instrumentation_arguments": [
+    "--driver-mode=gcc",
+    "-x",
+    "c",
+    "-std=c11",
+    "-O1",
+    "-g",
+    "-fno-omit-frame-pointer",
+    "-fno-optimize-sibling-calls",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-fno-common",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic"
+  ],
+  "runtime_options": {
+    "ASAN_OPTIONS": "halt_on_error=1:abort_on_error=0:detect_leaks=0",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+  },
+  "files": [
+    {
+      "path": "project/buffer.c",
+      "sha256": "17c9edf0d33f2800be53615da1fa2a496ddf41a06a0b837b44d042db84804394",
+      "bytes": 515
+    },
+    {
+      "path": "inputs/within-bounds.stdin",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "inputs/boundary.stdin",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    }
+  ],
+  "build_arguments": [
+    "--driver-mode=gcc",
+    "-x",
+    "c",
+    "-std=c11",
+    "-O1",
+    "-g",
+    "-fno-omit-frame-pointer",
+    "-fno-optimize-sibling-calls",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-fno-common",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "/tmp/fixture/store/.evidence-ykLm0t/project/buffer.c",
+    "-o",
+    "/tmp/fixture/store/.work-ly0cs9/program"
+  ],
+  "source_snapshot_at_execution": "/tmp/fixture/store/.evidence-ykLm0t/project",
+  "build": {
+    "termination": "exited",
+    "exit_code": 0,
+    "signal": null,
+    "duration_ms": 72,
+    "stdout": "",
+    "stderr": "",
+    "captured_bytes": 0,
+    "output_truncated": false
+  },
+  "cases": [
+    {
+      "id": "within-bounds",
+      "status": "no_error_observed",
+      "findings": [],
+      "process": {
+        "termination": "exited",
+        "exit_code": 0,
+        "signal": null,
+        "duration_ms": 5,
+        "stdout": "case finished\n",
+        "stderr": "",
+        "captured_bytes": 14,
+        "output_truncated": false
+      }
+    },
+    {
+      "id": "boundary",
+      "status": "sanitizer_error",
+      "findings": [
+        {
+          "sanitizer": "AddressSanitizer",
+          "kind": "heap-buffer-overflow",
+          "summary": "heap-buffer-overflow /tmp/fixture/store/.evidence-ykLm0t/project/buffer.c:13:39 in main"
+        }
+      ],
+      "process": {
+        "termination": "exited",
+        "exit_code": 1,
+        "signal": null,
+        "duration_ms": 149,
+        "stdout": "",
+        "stderr": "=================================================================\n==1085==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020 at pc 0xaaaabf0305e4 bp 0xfffff8714210 sp 0xfffff8714208\nWRITE of size 4 at 0x502000000020 thread T0\n    #0 0xaaaabf0305e0 in main /tmp/fixture/store/.evidence-ykLm0t/project/buffer.c:13:39\n    #1 0xffffa09284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)\n    #2 0xffffa0928594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)\n    #3 0xaaaabef53f6c in _start (/tmp/fixture/store/.work-ly0cs9/program+0x33f6c) (BuildId: 719e685d952c3bbb6eff890142ce6c39c2b82256)\n\n0x502000000020 is located 0 bytes after 16-byte region [0x502000000010,0x502000000020)\nallocated by thread T0 here:\n    #0 0xaaaabeff2b84 in malloc (/tmp/fixture/store/.work-ly0cs9/program+0xd2b84) (BuildId: 719e685d952c3bbb6eff890142ce6c39c2b82256)\n    #1 0xaaaabf03053c in main /tmp/fixture/store/.evidence-ykLm0t/project/buffer.c:10:28\n    #2 0xffffa09284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)\n    #3 0xffffa0928594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)\n    #4 0xaaaabef53f6c in _start (/tmp/fixture/store/.work-ly0cs9/program+0x33f6c) (BuildId: 719e685d952c3bbb6eff890142ce6c39c2b82256)\n\nSUMMARY: AddressSanitizer: heap-buffer-overflow /tmp/fixture/store/.evidence-ykLm0t/project/buffer.c:13:39 in main\nShadow bytes around the buggy address:\n  0x501ffffffd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n  0x501ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n  0x501ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n  0x501fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n  0x501fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n=>0x502000000000: fa fa 00 00[fa]fa fa fa fa fa fa fa fa fa fa fa\n  0x502000000080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\n  0x502000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\n  0x502000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\n  0x502000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\n  0x502000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa\nShadow byte legend (one shadow byte represents 8 application bytes):\n  Addressable:           00\n  Partially addressable: 01 02 03 04 05 06 07 \n  Heap left redzone:       fa\n  Freed heap region:       fd\n  Stack left redzone:      f1\n  Stack mid redzone:       f2\n  Stack right redzone:     f3\n  Stack after return:      f5\n  Stack use after scope:   f8\n  Global redzone:          f9\n  Global init order:       f6\n  Poisoned by user:        f7\n  Container overflow:      fc\n  Array cookie:            ac\n  Intra object redzone:    bb\n  ASan internal:           fe\n  Left alloca redzone:     ca\n  Right alloca redzone:    cb\n==1085==ABORTING\n",
+        "captured_bytes": 2978,
+        "output_truncated": false
+      }
+    }
+  ],
+  "outcome": "findings_observed",
+  "execution": "complete",
+  "comparison": null,
+  "limitations": [
+    "Only declared inputs and instrumented code were exercised; no path-coverage claim.",
+    "Leak detection, thread checking, fuzzing and static analysis were not performed.",
+    "Local execution uses your permissions; process limits are not an OS sandbox.",
+    "Compiler fingerprint identifies the driver, not every system header, library or toolchain component.",
+    "Logs are size-bounded and decoded as UTF-8 with replacement for invalid bytes."
+  ]
+}
