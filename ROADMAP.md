@@ -7,6 +7,8 @@
 - [x] Save source/input snapshots, compiler identity, and bounded diagnostics.
 - [x] Retest changed source with the same registered definition and link evidence.
 - [x] Expose the shared engine through the CLI and MCP, with cancellation.
+- [x] Support MCP discovery and the legacy handshake, task status across
+  processes, bounded structured results and explicit stream pages.
 - [x] Verify fault/control pairs, limits, malformed inputs, and official MCP use.
 - [x] Harden local file and protocol boundaries. Give agents and engineers bounded
   execution traces for saved runs and failures before report creation, without

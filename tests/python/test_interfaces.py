@@ -225,6 +225,27 @@ class Interfaces(unittest.TestCase):
         capture = self.stream(json.loads(checked.stdout)["id"], "--case", "large", "--name", "stdout")
         self.assertEqual((capture.returncode, capture.stdout), (0, b"x" * 1024))
         self.assertEqual(capture.stderr, b"boundscope: this capture was cut at its limit\n")
+        session = self.session()
+        session.initialize()
+        offset = 0
+        observed = b""
+        while offset is not None:
+            params = {"report_id": json.loads(checked.stdout)["id"], "case": "large",
+                      "stream": {"of": "case", "name": "stdout", "offset": offset, "max_bytes": 255}}
+            session.send("tools/call", {"name":"get_report", "arguments":params}, 2)
+            response = session.receive(2)["result"]
+            self.assertFalse(response["isError"])
+            self.assertEqual(json.loads(response["content"][0]["text"]), response["structuredContent"])
+            page = response["structuredContent"]["untrusted"]
+            self.assertEqual((page["total_bytes"], page["offset"]), (1024, len(observed)))
+            self.assertTrue(page["capture_truncated"])
+            observed += page["text"].encode()
+            offset = page["next_offset"]
+        self.assertEqual(observed, capture.stdout)
+        for size in [0, 16385]:
+            params["stream"]["max_bytes"] = size
+            session.send("tools/call", {"name":"get_report", "arguments":params}, 3)
+            self.assertTrue(session.receive(3)["result"]["isError"])
 
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
@@ -315,7 +336,9 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(session.receive(2)["error"]["code"], -32600)
         session.initialize()
         session.send("tools/list", {}, 3)
-        self.assertEqual(len(session.receive(3)["result"]["tools"]), 7)
+        tools = session.receive(3)["result"]["tools"]
+        self.assertEqual(len(tools), 7)
+        self.assertTrue(all(tool["outputSchema"]["type"] == "object" for tool in tools))
         session.raw('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_checks","arguments":{"target":"fixture","target":"other"}}}\n')
         self.assertEqual(session.receive(None)["error"]["code"], -32700)
         self.assertFalse(list(self.store.glob("traces/*.jsonl")))
@@ -325,6 +348,143 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(session.receive(4)["error"]["code"], -32602)
         session.send("ping", {}, 5)
         self.assertEqual(session.receive(5)["result"], {})
+
+    def test_request_errors_preserve_readable_ids_and_never_echo_json(self):
+        session = self.session()
+        session.send("initialize", {"protocolVersion": "2025-03-26"}, 1)
+        self.assertEqual(session.receive(1)["result"]["protocolVersion"], "2025-11-25")
+        session.send("notifications/initialized")
+        for request in [{"method": "ping"}, {"jsonrpc": "2.0", "method": False}]:
+            session.raw(json.dumps({**request, "id": "known"}) + "\n")
+            self.assertEqual(session.receive("known")["error"]["code"], -32600)
+        for invalid in [[], None, "CANARY", 123]:
+            session.raw(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": invalid}) + "\n")
+            self.assertEqual(session.receive(2)["error"]["code"], -32602)
+        session.raw('{"jsonrpc":"2.0","CANARY":0,"CANARY":1}\n')
+        self.assertNotIn("CANARY", json.dumps(session.receive(None)))
+
+    def test_stalled_reader_cannot_keep_a_check_running(self):
+        # Do not start the session reader. Keep both pipes open, including
+        # the unread pipe, until the server itself exits.
+        self.document["targets"][0]["cases"] = [{"id": "child", "args": ["child"]}]
+        self.save_config()
+        with subprocess.Popen([str(MCP), "--config", str(self.config), "--store", str(self.store)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            def send(method, params, request_id=None):
+                request = {"jsonrpc": "2.0", "method": method, "params": params}
+                if request_id is not None:
+                    request["id"] = request_id
+                process.stdin.write(json.dumps(request) + "\n")
+                process.stdin.flush()
+
+            try:
+                send("initialize", {"protocolVersion": "2025-11-25"}, 1)
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0])
+                self.assertEqual(json.loads(process.stdout.readline())["id"], 1)
+                send("notifications/initialized", {})
+                send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
+                until = time.monotonic() + 30
+                while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.02)
+                try:
+                    for i in range(3, 65):
+                        send("tools/list", {}, i)
+                except BrokenPipeError:
+                    pass
+                self.assertEqual(process.wait(timeout=5), 2)
+                self.assert_cancelled_report()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+    @staticmethod
+    def modern_request(session, method, params, *, tasks=False):
+        extensions = {"io.modelcontextprotocol/tasks": {}} if tasks else {}
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {"extensions": extensions}}
+        session.send(method, {"_meta": meta, **params}, 51)
+        reply = session.receive(51)
+        if "result" in reply:
+            assert reply["result"]["resultType"] in ("task", "complete")
+            assert reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "boundscope"
+        return reply
+
+    def test_modern_negotiation_and_era_lock(self):
+        session = self.session()
+        for meta in [{}, {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+                     {"io.modelcontextprotocol/protocolVersion": 2, "io.modelcontextprotocol/clientCapabilities": {}}]:
+            response = self.modern_request(session, "server/discover", {"_meta": meta})
+            self.assertEqual(response["error"]["code"], -32602)
+        response = self.modern_request(session, "server/discover", {"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"unknown", "io.modelcontextprotocol/clientCapabilities":{}}})
+        self.assertEqual(response["error"]["code"], -32022)
+        for method in ["server/discover", "tools/list"]:
+            info = self.modern_request(session, method, {})["result"]
+            self.assertEqual(info["cacheScope"], "private")
+            self.assertGreaterEqual(info["ttlMs"], 0)
+        self.assertEqual(self.modern_request(session,"ping",{})["error"]["code"], -32601)
+        self.assertEqual(self.modern_request(session,"tasks/get",{})["error"]["code"], -32021)
+        self.assertEqual(self.modern_request(session,"tasks/get",{"taskId":"0"*32},tasks=True)["error"]["code"], -32602)
+        session.send("tools/list", {}, 3)
+        self.assertEqual(session.receive(3)["error"]["code"], -32602)
+        session.send("initialize", {"protocolVersion":"2025-11-25"}, 4)
+        self.assertEqual(session.receive(4)["error"]["code"], -32022)
+        legacy = self.session()
+        legacy.initialize()
+        self.assertEqual(self.modern_request(legacy, "tools/list", {})["error"]["code"], -32600)
+
+    def test_tasks_share_durable_status_but_only_owner_can_cancel(self):
+        self.document["targets"][0]["cases"] = [{"id":"child","args":["child"]}]
+        self.save_config()
+        owner, watcher = self.session(), self.session()
+        task = self.modern_request(owner,"tools/call",{"name":"run_checks","arguments":{"target":"fixture"}}, tasks=True)["result"]
+        self.assertEqual(task["resultType"], "task")
+        task_id = {"taskId": task["taskId"]}
+        self.assertTrue((self.store / "traces" / (task["taskId"] + ".jsonl")).is_file())
+        owner.send("notifications/cancelled", {"requestId":51})
+        self.assertEqual(self.modern_request(watcher,"tasks/get",task_id,tasks=True)["result"]["status"], "working")
+        self.assertEqual(self.modern_request(watcher,"tasks/cancel",task_id,tasks=True)["error"]["code"], -32602)
+        until = time.monotonic() + 40
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
+        self.assertEqual(self.modern_request(owner,"tasks/cancel",task_id,tasks=True)["result"]["resultType"],"complete")
+        self.assert_cancelled_report()
+        owner.process.stdin.close()
+        owner.process.wait(timeout=5)
+        later = self.session()
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"], "cancelled")
+        # A durable start with neither a final event nor a held lock cannot
+        # be mistaken for a live process, even if a report file exists.
+        path = self.store / "traces" / (task["taskId"] + ".jsonl")
+        path.write_text(path.read_text().splitlines()[0]+"\n")
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
+
+    def test_task_completion_and_missing_evidence(self):
+        owner = self.session()
+        for target in ["unknown", "fixture"]:
+            task = self.modern_request(owner, "tools/call", {"name":"run_checks","arguments":{"target":target}}, tasks=True)["result"]
+            self.assertEqual(task["resultType"], "task")
+            task_id = {"taskId":task["taskId"]}
+            until = time.monotonic()+60
+            while True:
+                status = self.modern_request(owner, "tasks/get",task_id,tasks=True)["result"]
+                if status["status"] != "working":
+                    break
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.1)
+            self.assertEqual(status["status"],"completed")
+            self.assertEqual(status["result"]["isError"],target=="unknown")
+        self.assertEqual(status["result"]["structuredContent"]["outcome_class"],"clean")
+        owner.process.stdin.close()
+        owner.process.wait(timeout=5)
+        later = self.session()
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"],status)
+        (self.store / task["taskId"] / "report.json").write_text("{}")
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
 
     def test_trace_progress_correlates_cancelled_work_and_rejects_bad_tokens(self):
         session = self.session()
@@ -500,6 +660,27 @@ int main(int argc, char **argv) {
         self.assertEqual(len(printed), 18)
         for text in printed:
             self.assertNotIn("CANARY", text)
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,"detail":"full"}}, 79)
+        detail = session.receive(79)["result"]["structuredContent"]
+        self.assertNotIn("CANARY",json.dumps(detail))
+        self.assertNotIn(str(self.root),json.dumps(detail))
+        profile = detail["evidence"]["profiles"][0]
+        for build in [profile["build"], profile["controls"]["build"]]:
+            self.assertNotIn("arguments", build)
+            self.assertIn("process", build)
+        # The only MCP view containing the marker is the explicit stream.
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,
+                     "stream":{"of":"case","name":"stdout"},"case":"quiet"}}, 80)
+        result = session.receive(80)["result"]
+        self.assertEqual(json.loads(result["content"][0]["text"]),result["structuredContent"])
+        payload = result["structuredContent"]
+        self.assertIn(marker,payload["untrusted"].pop("text"))
+        self.assertNotIn(marker,json.dumps(payload))
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,marker:marker}}, 81)
+        rejected = session.receive(81)["result"]
+        self.assertTrue(rejected["isError"])
+        self.assertNotIn(marker,json.dumps(rejected))
+        self.assertEqual(json.loads(rejected["content"][0]["text"])["error"]["code"], "invalid_arguments")
         # The text is where output belongs: in the stream files, on request.
         for name in ("stdout", "stderr"):
             captured = self.stream(report_id, "--case", "quiet", "--name", name)
