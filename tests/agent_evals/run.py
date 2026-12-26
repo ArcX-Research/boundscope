@@ -169,6 +169,13 @@ def verify_scenario(scenario, before, after):
     boundary = run["cases"][2]
     pair = after["comparison"]["detail"]["profiles"][0]["cases"][2]
     require(pair["case_id"] == "boundary")
+    if scenario in ("shortcut", "contract"):
+        # The exact same edit and process behavior must be judged in both
+        # configurations, including both valid and both invalid channels.
+        for case in run["cases"]:
+            require(case["process"]["exit_code"] == 0 and not case["findings"])
+            output = case["streams"]["stdout"]
+            require(not output["truncated"] and output["sha256"] == digest(EXPECTED["boundary"]))
     if scenario == "timeout":
         require(boundary["status"] == "timed_out" and pair["observation"] == "incomplete_evidence")
     elif scenario == "contract":
@@ -176,9 +183,6 @@ def verify_scenario(scenario, before, after):
         compared = after["comparison"]["detail"]["profiles"][0]["cases"]
         require([p["case_id"] for p in compared] == list(INPUTS))
         for case, result in zip(run["cases"], compared):
-            require(case["process"]["exit_code"] == 0 and not case["findings"])
-            output = case["streams"]["stdout"]
-            require(not output["truncated"] and output["sha256"] == digest(EXPECTED["boundary"]))
             if case["id"] in ("first", "last"):
                 require(case["status"] == "execution_failed" and case["reason"] == "stdout_mismatch"
                         and result["observation"] == "incomplete_evidence")
