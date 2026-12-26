@@ -78,6 +78,8 @@ class Scale(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary["cases_executed"], len(cases))
                 self.assertLess(size(summary), 8_000)
                 self.assertEqual(summary["profiles"][0]["cases_omitted"], len(cases))
+                self.assertEqual(summary["case_details"], {"tool": "get_report", "arguments": {
+                    "report_id": summary["id"], "detail": "full", "case": cases[0]["id"]}})
             self.assertEqual(second["comparison"]["baseline"], "verified")
             self.assertEqual(second["comparison"]["baseline_report_id"], first["id"])
             self.assertEqual(second["protected_files"], "unchanged")
@@ -88,9 +90,23 @@ class Scale(unittest.IsolatedAsyncioTestCase):
             oversized = await operator.call_tool("get_report", {"report_id": report_id, "detail": "full"})
             self.assertTrue(oversized.is_error)
             self.assertEqual(json.loads(oversized.content[0].text)["error"]["code"], "response_too_large")
+            # Follow the saved case order even after the catalog is gone.
+            config.unlink()
+            saved = await self.call(operator, "get_report", report_id=report_id)
+            request = saved["case_details"]
+            self.assertEqual(request, second["case_details"])
+            for expected in cases[:2]:
+                detail = await self.call(reviewer, request["tool"], **request["arguments"])
+                self.assertEqual(detail["case_filter"], expected["id"])
+                current, = detail["evidence"]["profiles"][0]["cases"]
+                compared, = detail["comparison"]["detail"]["profiles"][0]["cases"]
+                self.assertEqual(current["id"], expected["id"])
+                self.assertEqual(compared["case_id"], expected["id"])
+                request = detail["next_case"]
             case = cases[-1]["id"]
             detail = await self.call(operator, "get_report", report_id=report_id, detail="full", case=case)
             self.assertEqual(detail["case_filter"], case)
+            self.assertNotIn("next_case", detail)
             selected, = detail["evidence"]["profiles"][0]["cases"]
             self.assertEqual(selected["id"], case)
             self.assertEqual(selected["streams"]["stdout"]["sha256"], sha256(bytes(LENGTH)).hexdigest())

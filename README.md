@@ -617,11 +617,13 @@ Use `get_report` to check protection for a saved run. The shorter MCP
 Summaries show up to ten findings. Follow the `next` tool call when there
 are more. Use `get_report` with `report_id` and `"finding_id":"F1"` to
 read just the first finding. These IDs are local to each report. For
-v2, ask `get_report` for `"detail":"full"` to inspect case
-evidence, including controls and stream digests. If the result exceeds the
-32,000-byte limit, add `"case":"boundary"` to select one case and omit the
-manifest. The CLI `report` command can read larger records. Version 1
-supports only the summary.
+v2, ask `get_report` for `"detail":"full"` to inspect case evidence, including
+controls and stream digests. Add `"case":"boundary"` to select one case and
+omit the manifest. When a summary omits cases, follow `case_details` for the
+first case, then `next_case` until absent. These calls follow the saved
+definition, including cases that never ran. Use the CLI `report` command
+for records over the 32,000-byte detail limit. Version 1 supports only
+the summary.
 
 To inspect the sanitizer log from the example, call `get_report` with the
 following arguments after substituting the actual ID.
@@ -644,7 +646,10 @@ character split across pages appears as escaped bytes. Check
 Escaping cannot make hostile instructions safe for an AI agent.
 
 Calls run synchronously by default. Request progress to learn the durable
-trace ID before execution. Set the client's tool timeout high enough for
+trace ID before execution. If the tool fails after announcing a trace, use
+`error.trace_id` with `get_trace`. A `check_already_active` error can include
+`active_trace_id` for the run already in progress.
+Set the client's tool timeout high enough for
 the builds, controls and all cases. A server runs one check at a time.
 Keep reading responses while work runs. The server cancels active work on
 disconnect, a full output queue or a stalled write. Output frames are

@@ -616,6 +616,26 @@ class Interfaces(unittest.TestCase):
         path.write_text(path.read_text().splitlines()[0]+"\n")
         self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
 
+    def test_execution_error_correlates_only_to_its_own_trace(self):
+        session = self.session()
+        session.initialize()
+        request_id = "client-id-must-stay-out-of-traces"
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "unknown"}}, request_id)
+        result = session.receive(request_id)["result"]
+        self.assertTrue(result["isError"])
+        error = json.loads(result["content"][0]["text"])["error"]
+        self.assertEqual(error["code"], "unknown_target")
+        self.assertRegex(error["trace_id"], r"^[0-9a-f]{32}$")
+        session.send("tools/call", {"name": "get_trace", "arguments": {"trace_id": error["trace_id"]}}, 3)
+        trace = session.receive(3)["result"]["structuredContent"]
+        self.assertEqual(trace["state"], "failed")
+        self.assertNotIn(request_id, json.dumps(trace))
+        # A rejected invocation has no trace, even when its request ID looks like one.
+        session.send("tools/call", {"name": "retest", "arguments": {}}, error["trace_id"])
+        rejected = session.receive(error["trace_id"])["result"]
+        self.assertTrue(rejected["isError"])
+        self.assertNotIn("trace_id", json.loads(rejected["content"][0]["text"])["error"])
+
     def test_task_completion_and_missing_evidence(self):
         owner = self.session()
         for target in ["unknown", "fixture"]:
@@ -631,6 +651,12 @@ class Interfaces(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(status["status"],"completed")
             self.assertEqual(status["result"]["isError"],target=="unknown")
+            if target == "unknown":
+                error = json.loads(status["result"]["content"][0]["text"])["error"]
+                self.assertEqual(error["trace_id"], task["taskId"])
+                self.assertEqual(error["code"], "operation_failed")
+                watcher = self.session()
+                self.assertEqual(self.modern_request(watcher,"tasks/get",task_id,tasks=True)["result"],status)
         self.assertEqual(status["result"]["structuredContent"]["outcome_class"],"clean")
         owner.process.stdin.close()
         owner.process.wait(timeout=5)
@@ -769,7 +795,12 @@ int main(int argc, char **argv) {
         live_trace = session.receive(15)["result"]["structuredContent"]
         self.assertEqual(live_trace["events"][-1]["detail"]["phase"], "case")
         session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 12)
-        self.assertTrue(session.receive(12)["result"]["isError"])
+        busy = session.receive(12)["result"]
+        self.assertTrue(busy["isError"])
+        error = json.loads(busy["content"][0]["text"])["error"]
+        self.assertEqual(error["code"], "check_already_active")
+        self.assertEqual(error["active_trace_id"], trace["trace_id"])
+        self.assertNotIn("trace_id", error)
         session.send("notifications/cancelled", {"requestId": 10, "reason": "test cancellation"})
         self.assert_cancelled_report()
         session.send("ping", {}, 13)

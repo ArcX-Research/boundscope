@@ -174,7 +174,11 @@ fn findings_page(summary: &mut Value, offset: usize, budget: usize) -> Result<()
     Ok(())
 }
 
-fn compact(mut value: Value) -> Result<Value> {
+fn case_request(id: &Value, case: &str) -> Value {
+    json!({"tool":"get_report","arguments":{"report_id":id,"detail":"full","case":case}})
+}
+
+fn compact(mut value: Value, first_case: Option<&str>) -> Result<Value> {
     annotate(&mut value);
     // For a large retest the case lists in the observation and comparison
     // can each exceed a context window. Keep profile/control status visible.
@@ -195,8 +199,9 @@ fn compact(mut value: Value) -> Result<Value> {
                 p["cases"] = json!([]);
             }
         }
-        value["case_details"] =
-            json!({"tool":"get_report","arguments":{"report_id":value["id"],"detail":"full"}});
+        if let Some(case) = first_case {
+            value["case_details"] = case_request(&value["id"], case);
+        }
     }
     value["findings"] = findings;
     findings_page(&mut value, 0, SUMMARY)?;
@@ -207,7 +212,8 @@ fn compact(mut value: Value) -> Result<Value> {
 }
 
 pub(super) fn summary(report: &Report) -> Result<Value> {
-    compact(report.summary())
+    let cases = &report.definition.target.cases;
+    compact(report.summary(), cases.first().map(|case| case.id.as_str()))
 }
 
 pub(super) fn page(value: &mut Value, key: &str, offset: usize) -> Result<()> {
@@ -347,8 +353,12 @@ impl Inspect {
                     }
                 }
                 if let Some(case) = self.case {
-                    if !report.definition.target.cases.iter().any(|c| c.id == case) {
-                        return Err(INVALID.into());
+                    // Follow the saved plan, even if execution stopped early
+                    // or the live catalog has since changed.
+                    let cases = &report.definition.target.cases;
+                    let index = cases.iter().position(|c| c.id == case).ok_or(INVALID)?;
+                    if let Some(next) = cases.get(index + 1) {
+                        value["next_case"] = case_request(&value["id"], &next.id);
                     }
                     for path in ["/evidence/profiles", "/comparison/detail/profiles"] {
                         if let Some(profiles) =
@@ -428,12 +438,13 @@ mod tests {
         let findings = vec![json!({"location":{"function":"x".repeat(2048)}}); 64];
         let cases = vec![json!({"id":"y".repeat(64)}); 64];
         let mut source = json!({"id":"a".repeat(32),"protected_files":"unverified","protected_count":256,"outcome":"findings_observed","execution":"incomplete","profiles":[{"cases":cases}], "comparison":{"detail":{"profiles":[{"cases":cases}]}},"findings":findings});
-        let short = compact(source.clone()).unwrap();
+        let short = compact(source.clone(), Some("first")).unwrap();
         assert_eq!(short["outcome_class"], "findings");
         assert_eq!(short["execution"], "incomplete");
         assert_eq!(short["protected_files"], "unverified");
         assert_eq!(short["protected_count"], 256);
         assert_eq!(short["profiles"][0]["cases_omitted"], 64);
+        assert_eq!(short["case_details"]["arguments"]["case"], "first");
         assert_eq!(
             short["comparison"]["detail"]["profiles"][0]["cases_omitted"],
             64
@@ -443,6 +454,9 @@ mod tests {
         assert_eq!(short["findings_omitted"], 64 - count);
         assert_eq!(short["next"]["arguments"]["offset"], count);
         source["outcome"] = json!("no_errors_observed");
-        assert_eq!(compact(source).unwrap()["outcome_class"], "incomplete");
+        assert_eq!(
+            compact(source, Some("first")).unwrap()["outcome_class"],
+            "incomplete"
+        );
     }
 }
