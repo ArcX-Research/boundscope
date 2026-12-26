@@ -640,6 +640,8 @@ pub enum Reporter {
 pub enum Reason {
     /// The program ended with an exit code of its own.
     NonzeroExit,
+    /// An otherwise quiet exit 0 failed its declared stdout digest check.
+    StdoutMismatch,
     /// A signal ended the program and no sanitizer reported on it.
     Signal,
     /// The exit code reserved for sanitizer reports, and no report arrived.
@@ -667,6 +669,7 @@ impl Reason {
     pub fn status(self) -> CaseStatus {
         match self {
             Self::NonzeroExit
+            | Self::StdoutMismatch
             | Self::Signal
             | Self::SanitizerExitWithoutReport
             | Self::UnparsedReport
@@ -2028,6 +2031,7 @@ mod tests {
         // Every reason belongs to exactly one of the two statuses.
         for (reason, status) in [
             (Reason::NonzeroExit, CaseStatus::ExecutionFailed),
+            (Reason::StdoutMismatch, CaseStatus::ExecutionFailed),
             (Reason::Signal, CaseStatus::ExecutionFailed),
             (
                 Reason::SanitizerExitWithoutReport,

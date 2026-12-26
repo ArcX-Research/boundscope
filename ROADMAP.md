@@ -47,6 +47,8 @@ pending.
   retests with changed harness bytes and check saved snapshots on read.
 - [x] Register binary inputs without requiring UTF-8 text, as base64 or as a
   file, and preserve the exact bytes.
+- [x] Check the exact standard output of a fixed case against an optional
+  expected digest and mark mismatched output as incomplete evidence.
 - [ ] Offer a reproducible case export.
 
 ## 3. Static analysis

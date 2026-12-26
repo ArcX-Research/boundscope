@@ -173,6 +173,32 @@ pub struct Case {
     /// Standard input read from a file below the target root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_file: Option<PathBuf>,
+    /// A further requirement for an otherwise successful observation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "expectation"
+    )]
+    pub expect: Option<ExpectedOutput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpectedOutput {
+    pub stdout_sha256: String,
+}
+
+// Only omission disables the check. Require an object with exactly one
+// member: serde's default Option and struct readers also accept null and
+// positional arrays, respectively. JSON parsing already rejects duplicate keys.
+fn expectation<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ExpectedOutput>, D::Error> {
+    let mut fields = BTreeMap::<String, String>::deserialize(deserializer)?;
+    let stdout_sha256 = fields
+        .remove("stdout_sha256")
+        .filter(|_| fields.is_empty())
+        .ok_or_else(|| serde::de::Error::custom("expect requires only stdout_sha256"))?;
+    Ok(Some(ExpectedOutput { stdout_sha256 }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +290,16 @@ impl Case {
         }
         if let Some(path) = &self.stdin_file {
             relative_path(path)?;
+        }
+        if self
+            .expect
+            .as_ref()
+            .is_some_and(|e| !crate::report::valid_digest(&e.stdout_sha256))
+        {
+            return Err(format!(
+                "case {} expect.stdout_sha256 must be 64 lowercase hexadecimal characters",
+                self.id
+            ));
         }
         self.inline_input().map(|_| ())
     }
@@ -490,6 +526,10 @@ impl Target {
 /// instead of being silently accepted under the old schema name.
 fn reject_v2_fields(document: &Value) -> Result<()> {
     fn check(object: &Value, fields: &[&str]) -> Result<()> {
+        // Positional arrays carry no names for this version check.
+        if !object.is_object() {
+            return Err("v1 targets and cases must be JSON objects".into());
+        }
         match fields.iter().find(|field| object.get(**field).is_some()) {
             Some(field) => Err(format!("\"{field}\" requires schema {SCHEMA_V2}")),
             None => Ok(()),
@@ -518,7 +558,7 @@ fn reject_v2_fields(document: &Value) -> Result<()> {
             ],
         )?;
         for case in items(target, "cases") {
-            check(case, &["stdin_base64", "stdin_file"])?;
+            check(case, &["stdin_base64", "stdin_file", "expect"])?;
         }
     }
     Ok(())
@@ -697,7 +737,7 @@ mod tests {
 
         // Every later field is refused under the v1 schema name.
         type Edit = fn(&mut Value);
-        let edits: [(&str, Edit); 12] = [
+        let edits: [(&str, Edit); 13] = [
             ("tools", |d| d["tools"] = json!({})),
             ("isolation", |d| d["isolation"] = json!("off")),
             ("kind", |d| d["targets"][0]["kind"] = json!("cases")),
@@ -718,6 +758,9 @@ mod tests {
             ("stdin_file", |d| {
                 d["targets"][0]["cases"][0]["stdin_file"] = json!("in")
             }),
+            ("expect", |d| {
+                d["targets"][0]["cases"][0]["expect"] = json!({"stdout_sha256":crate::digest(b"")})
+            }),
         ];
         for (field, edit) in edits {
             let mut document = v1.clone();
@@ -735,6 +778,45 @@ mod tests {
         let mut other = v1.clone();
         other["schema"] = json!("boundscope.targets.v3");
         assert!(scratch.load(&other).unwrap_err().contains("unsupported"));
+    }
+
+    #[test]
+    fn stdout_expectations_require_an_explicit_v2_object_and_a_canonical_digest() {
+        let scratch = Scratch::new();
+        let mut doc = scratch.document(SCHEMA_V2);
+        let omitted = scratch.load(&doc).unwrap();
+        let case = &omitted.targets[0].cases[0];
+        assert!(case.expect.is_none());
+        assert!(serde_json::to_value(case).unwrap().get("expect").is_none());
+        let hash = crate::digest(b"test");
+        for bad in [
+            json!(null),
+            json!({}),
+            json!(false),
+            json!([hash]),
+            json!({"stdout_sha256":null}),
+            json!({"stdout_sha256":42}),
+            json!({"stdout_sha256":hash,"exit_code":1}),
+            json!({"stdout_sha256":"g".repeat(64)}),
+            json!({"stdout_sha256":"f".repeat(63)}),
+            json!({"stdout_sha256":"f".repeat(65)}),
+            json!({"stdout_sha256":hash.to_uppercase()}),
+        ] {
+            doc["targets"][0]["cases"][0]["expect"] = bad.clone();
+            assert!(scratch.load(&doc).is_err(), "{bad}");
+        }
+        doc["targets"][0]["cases"][0]["expect"] = json!({"stdout_sha256":hash});
+        let catalog = scratch.load(&doc).unwrap();
+        let saved = serde_json::to_value(&catalog.targets[0].cases[0]).unwrap();
+        assert_eq!(saved["expect"]["stdout_sha256"], hash);
+        doc["schema"] = json!(SCHEMA_V1);
+        for case in [
+            json!({"id":"one","expect":null}),
+            json!(["one",[],"",null,null,{"stdout_sha256":hash}]),
+        ] {
+            doc["targets"][0]["cases"][0] = case;
+            assert!(scratch.load(&doc).is_err());
+        }
     }
 
     #[test]
