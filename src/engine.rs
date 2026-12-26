@@ -274,12 +274,14 @@ impl Engine {
         let mut staging = Staging::create(&self.store)?;
         trace.phase(Phase::Snapshot, None)?;
         let mut source_bytes = 0usize;
+        let mut source_lines = std::collections::BTreeMap::new();
         for relative in target.sources.iter().chain(&target.headers) {
             let bytes = project.read(relative, FILE_BYTES)?;
             source_bytes += bytes.len();
             if source_bytes > TOTAL_SOURCE_BYTES {
                 return Err("declared source exceeds 16 MiB combined limit".into());
             }
+            source_lines.insert(relative.clone(), crate::diagnostics::line_count(&bytes));
             staging.capture(&Path::new("project").join(relative), &bytes)?;
         }
         for dir in &target.include_dirs {
@@ -296,6 +298,7 @@ impl Engine {
             plan: &definition.plan,
             working: working.path(),
             staging: &mut staging,
+            source_lines: &source_lines,
             isolation: &isolation,
             cancel,
             trace: &mut *trace,

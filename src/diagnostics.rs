@@ -229,8 +229,7 @@ pub struct Frame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
     /// A declared file of the target, relative to its root. Absent for
-    /// frames outside the project, and when a bare file name matches more
-    /// than one declared file.
+    /// frames outside the project, including ambiguous bare names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// Present only together with `file`. Absent for code the compiler
@@ -333,8 +332,23 @@ pub const UNDEFINED: Family = Family {
 pub struct SourceContext<'a> {
     /// The evidence snapshot directory whose files were compiled.
     pub snapshot: &'a Path,
-    /// Declared files, relative to `snapshot`.
-    pub files: &'a [PathBuf],
+    /// Physical line counts from the source bytes captured before the build,
+    /// keyed by declared path relative to `snapshot`.
+    pub files: &'a BTreeMap<PathBuf, usize>,
+}
+
+/// Count physical source lines without decoding or rereading a file. Clang
+/// treats LF, CR and CRLF as line endings. An unterminated last line counts.
+pub(crate) fn line_count(bytes: &[u8]) -> usize {
+    let mut lines = 0;
+    let mut previous_cr = false;
+    for &byte in bytes {
+        if byte == b'\r' || (byte == b'\n' && !previous_cr) {
+            lines += 1;
+        }
+        previous_cr = byte == b'\r';
+    }
+    lines + usize::from(bytes.last().is_some_and(|b| !matches!(b, b'\r' | b'\n')))
 }
 
 /// Whether `text` is spelled like a symbolized C or C++ function name.
@@ -499,8 +513,10 @@ impl Finding {
                     (Some(path), FrameScope::Project) => {
                         file(path) && (frame.line.is_some() || frame.column.is_none())
                     }
-                    (None, _) => frame.line.is_none() && frame.column.is_none(),
-                    (Some(_), FrameScope::OutsideProject) => false,
+                    (None, FrameScope::OutsideProject) => {
+                        frame.line.is_none() && frame.column.is_none()
+                    }
+                    _ => false,
                 }
         };
         let stacks = std::iter::once(&self.stack).chain(self.related.iter().map(|r| &r.frames));
@@ -701,8 +717,6 @@ fn split_location(text: &str) -> Option<(&str, u32, Option<u32>)> {
 enum Resolved {
     /// A declared file, as the target names it.
     Declared(String),
-    /// A bare file name that more than one declared file has.
-    Ambiguous,
     /// Below the snapshot, yet not a declared file. Only declared files are
     /// compiled there, so the text did not come from an honest build.
     Undeclared,
@@ -715,8 +729,8 @@ struct Resolver {
     prefix: String,
     /// Declared files, relative to the snapshot.
     declared: BTreeSet<String>,
-    /// Declared files by file name; more than one when a name is not unique.
-    names: BTreeMap<String, Vec<String>>,
+    /// File names to declared path and line count, or None for ambiguous names.
+    names: BTreeMap<String, Option<(String, usize)>>,
     /// The most spaces a declared file name holds.
     spaces: usize,
 }
@@ -727,20 +741,19 @@ impl Resolver {
         if !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut names = BTreeMap::new();
         let mut declared = BTreeSet::new();
-        for file in context.files {
+        for (file, &lines) in context.files {
             let (Some(name), Some(path)) =
                 (file.file_name().and_then(|n| n.to_str()), file.to_str())
             else {
                 continue;
             };
-            if declared.insert(path.to_string()) {
-                names
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(path.to_string());
-            }
+            declared.insert(path.to_string());
+            names
+                .entry(name.to_string())
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| Some((path.to_string(), lines)));
         }
         let spaces = names.keys().map(|name| name.matches(' ').count()).max();
         Self {
@@ -768,18 +781,20 @@ impl Resolver {
         (!parts.is_empty()).then(|| parts.join("/"))
     }
 
-    fn file(&self, printed: &str) -> Resolved {
+    fn file(&self, printed: &str, line: Option<u32>) -> Resolved {
         if printed.starts_with(&self.prefix) {
             return match self.relative(printed) {
                 Some(relative) if self.declared.contains(&relative) => Resolved::Declared(relative),
                 _ => Resolved::Undeclared,
             };
         }
-        // Some symbolizers print only the file name.
-        match self.names.get(printed).map(Vec::as_slice) {
-            Some([path]) => Resolved::Declared(path.clone()),
-            Some(_) => Resolved::Ambiguous,
-            None => Resolved::Outside,
+        // atos can print only a basename. A system header may have the same
+        // name. Require an unambiguous file and a line it could actually hold.
+        match (self.names.get(printed), line) {
+            (Some(Some((path, lines))), Some(n)) if (1..=*lines).contains(&(n as usize)) => {
+                Resolved::Declared(path.clone())
+            }
+            _ => Resolved::Outside,
         }
     }
 
@@ -905,12 +920,11 @@ fn frame(line: &str, resolver: &Resolver, rejected: &mut BTreeSet<Field>) -> Opt
         scope: FrameScope::OutsideProject,
     };
     if let Some((path, line, column)) = location.filter(|(path, ..)| *path != "??") {
-        match resolver.file(path) {
+        match resolver.file(path, line) {
             Resolved::Declared(file) => {
                 frame.scope = FrameScope::Project;
                 (frame.file, frame.line, frame.column) = (Some(file), line, column);
             }
-            Resolved::Ambiguous => frame.scope = FrameScope::Project,
             Resolved::Undeclared => {
                 rejected.insert(Field::File);
             }
@@ -936,8 +950,15 @@ fn position(text: &str) -> Position<'_> {
 /// Split `function location`, where both parts may contain spaces and the
 /// location may lack a line.
 fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Position<'a>>) {
+    // Prefer the full path to a bare name at its end, even with spaces.
+    if tail.starts_with('/') {
+        return ("", Some(position(tail)));
+    }
+    if let Some(at) = tail.find(" /") {
+        return (&tail[..at], Some(position(&tail[at + 1..])));
+    }
     let at_boundary = |at: usize| at == 0 || tail[..at].ends_with(' ');
-    // A path below the snapshot, wherever its spaces are.
+    // A relative path below the snapshot, wherever its spaces are.
     if let Some(at) = tail.find(&resolver.prefix).filter(|at| at_boundary(*at)) {
         return (&tail[..at], Some(position(&tail[at..])));
     }
@@ -947,14 +968,6 @@ fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Posit
     let (path, line, column) = position(tail);
     if let Some(at) = resolver.named(path, line.is_some()) {
         return (&tail[..at], Some((&path[at..], line, column)));
-    }
-    // Any other absolute path.
-    if let Some(at) = tail
-        .find(" /")
-        .map(|at| at + 1)
-        .or(tail.starts_with('/').then_some(0))
-    {
-        return (&tail[..at], Some(position(&tail[at..])));
     }
     // A final `name:line` word.
     let at = tail.rfind(' ').map_or(0, |at| at + 1);
@@ -993,14 +1006,16 @@ impl Draft {
             .then(|| split_location(before.trim()))
             .flatten()
             .filter(|(_, line, _)| *line > 0)
-            .and_then(|(path, line, column)| match resolver.file(path) {
-                Resolved::Declared(file) => Some((file, line, column)),
-                Resolved::Undeclared => {
-                    rejected.insert(Field::File);
-                    None
-                }
-                Resolved::Ambiguous | Resolved::Outside => None,
-            });
+            .and_then(
+                |(path, line, column)| match resolver.file(path, Some(line)) {
+                    Resolved::Declared(file) => Some((file, line, column)),
+                    Resolved::Undeclared => {
+                        rejected.insert(Field::File);
+                        None
+                    }
+                    Resolved::Outside => None,
+                },
+            );
         Self {
             family,
             opening,
@@ -1180,8 +1195,40 @@ mod tests {
         };
     }
 
+    #[test]
+    fn physical_lines_include_the_final_unterminated_line() {
+        for (bytes, lines) in [
+            (&b""[..], 0),
+            (b"\n", 1),
+            (b"\r\n", 1),
+            (b"one\rtwo\r", 2),
+            (b"one\n\rtwo", 3),
+            (b"\xff\r\n\r\nlast", 3),
+        ] {
+            assert_eq!(line_count(bytes), lines);
+        }
+    }
+
     fn parse_in(stderr: &str, snapshot: &str, files: &[&str]) -> Vec<Finding> {
-        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let files = files
+            .iter()
+            .map(|&name| {
+                let lines = match name {
+                    "faults.c" => {
+                        line_count(include_bytes!("../tests/fixtures/diagnostics/faults.c"))
+                    }
+                    "names.cpp" => line_count(include_bytes!(
+                        "../tests/fixtures/diagnostics/cxx/names.cpp"
+                    )),
+                    "function.h" => line_count(include_bytes!(
+                        "../tests/fixtures/diagnostics/cxx/function.h"
+                    )),
+                    "asan_heap_overflow.c" => canary_sources()[Path::new(name)],
+                    _ => 9, // Synthetic source for the parser edge cases.
+                };
+                (PathBuf::from(name), lines)
+            })
+            .collect();
         parse(
             stderr,
             &SourceContext {
@@ -1476,16 +1523,23 @@ mod tests {
             .join(name)
     }
 
+    fn canary_sources() -> BTreeMap<PathBuf, usize> {
+        include_str!("../tests/fixtures/diagnostics/canaries/sources.tsv")
+            .lines()
+            .map(|line| {
+                let (path, count) = line.split_once('\t').unwrap();
+                (PathBuf::from(path), count.parse().unwrap())
+            })
+            .collect()
+    }
+
     #[test]
     fn every_canary_report_from_both_macos_compilers_yields_its_summary_kind() {
         // 77 real reports, one per detected sanitizer check and compiler. `expected.tsv`
         // was made from their SUMMARY lines with text tools, not this parser.
         let root = fixture_directory("canaries");
-        let sources: Vec<PathBuf> = std::fs::read_to_string(root.join("sources.txt"))
-            .unwrap()
-            .lines()
-            .map(PathBuf::from)
-            .collect();
+        let sources = canary_sources();
+        let declared: Vec<_> = sources.keys().cloned().collect();
         let context = SourceContext {
             snapshot: Path::new("/fixture/lab/canaries"),
             files: &sources,
@@ -1508,7 +1562,7 @@ mod tests {
             );
             // Every real report passes validation whole and verifies as saved.
             assert_eq!(finding.rejected_fields, [], "{name}");
-            finding.verify(&sources).unwrap();
+            finding.verify(&declared).unwrap();
             assert!(
                 !finding.stack.is_empty() && finding.stack.len() <= STACK_FRAMES,
                 "{name}: {} frames",
@@ -1814,13 +1868,13 @@ mod tests {
     fn frames_with_spaces_parentheses_and_traversal_are_split_correctly() {
         let resolver = Resolver::new(&SourceContext {
             snapshot: Path::new("/store (old)/.evidence-1/project"),
-            files: &[
-                PathBuf::from("src/my file.c"),
-                PathBuf::from("src/util.c"),
-                PathBuf::from("lib/util.c"),
-                PathBuf::from("include/queue"),
-                PathBuf::from("gen/file.c"),
-            ],
+            files: &BTreeMap::from([
+                (PathBuf::from("src/my file.c"), 9),
+                (PathBuf::from("src/util.c"), 12),
+                (PathBuf::from("lib/util.c"), 12),
+                (PathBuf::from("include/queue"), 7),
+                (PathBuf::from("gen/file.c"), 9),
+            ]),
         });
         let parsed = |line: &str| {
             let mut rejected = BTreeSet::new();
@@ -1864,7 +1918,7 @@ mod tests {
         );
         assert_eq!(
             named("    #1 0x1 in main util.c:9"),
-            ("main".into(), None, None, None, Project)
+            ("main".into(), None, None, None, OutsideProject)
         );
         // When one declared name ends with another, the longest one that
         // leaves a function before it is the file.
@@ -1880,7 +1934,7 @@ mod tests {
         );
         assert_eq!(
             named("    #1 0x1 in my file.c"),
-            ("my".into(), Some("gen/file.c".into()), None, None, Project)
+            ("my".into(), None, None, None, OutsideProject)
         );
         assert_eq!(
             named("    #1 0x1 in my file.c:9"),
@@ -1893,6 +1947,11 @@ mod tests {
             )
         );
         // A path outside the snapshot is not recorded.
+        // A system file ending in a declared basename is still absolute.
+        assert_eq!(
+            named("    #2 0x1 in g /usr/include/other file.c:7:3"),
+            ("g".into(), None, None, None, OutsideProject)
+        );
         assert_eq!(
             named("    #2 0x1 in g /usr/include/c++/v1/string view:12:5"),
             ("g".into(), None, None, None, OutsideProject)
@@ -1909,11 +1968,7 @@ mod tests {
                 Some("src/my file.c"),
                 Project,
             ),
-            (
-                "    #1 0x1 in main my file.c",
-                Some("src/my file.c"),
-                Project,
-            ),
+            ("    #1 0x1 in main my file.c", None, OutsideProject),
             (
                 "    #1 0x1 in main /store (old)/.evidence-1/project/src/util.c:0",
                 Some("src/util.c"),
@@ -1924,7 +1979,9 @@ mod tests {
                 Some("src/util.c"),
                 Project,
             ),
-            ("    #1 0x1 in main util.c", None, Project),
+            ("    #1 0x1 in main util.c", None, OutsideProject),
+            ("    #1 0x1 in main my file.c:0", None, OutsideProject),
+            ("    #1 0x1 in main my file.c:10", None, OutsideProject),
             (
                 "    #1 0x1 in main /usr/include/stdio.h",
                 None,
@@ -1950,13 +2007,7 @@ mod tests {
         );
         assert_eq!(
             named("    #1 0x1 in push queue"),
-            (
-                "push".into(),
-                Some("include/queue".into()),
-                None,
-                None,
-                Project
-            )
+            ("push".into(), None, None, None, OutsideProject)
         );
         assert_eq!(
             named("    #1 0x1 in queue queue:7"),
@@ -2042,6 +2093,43 @@ mod tests {
     }
 
     #[test]
+    fn a_library_header_cannot_claim_a_line_beyond_the_declared_header() {
+        for report in [
+            fixture!("cxx/apple-clang-21-atos/library-header"),
+            fixture!("cxx/llvm-23-atos/library-header"),
+        ] {
+            let finding = names(report);
+            assert!(report.contains(" function.h:17"));
+            assert!(
+                finding
+                    .stack
+                    .iter()
+                    .all(|f| f.file.as_deref() != Some("function.h"))
+            );
+            assert_eq!(finding.location.as_ref().unwrap().file, "names.cpp");
+        }
+        let finding = names(fixture!("cxx/apple-clang-21-atos/library-header"));
+        assert_eq!(finding.location.as_ref().unwrap().line, 103);
+        assert!(finding.stack[..2].iter().all(|frame| !frame.in_project()));
+        assert_eq!(
+            finding.fingerprint,
+            digest(&[
+                FINGERPRINT_FORMAT,
+                "AddressSanitizer",
+                "heap-buffer-overflow",
+                "main"
+            ])
+        );
+        // The project header has a real fault on its fifth and last line.
+        let finding = names(fixture!("cxx/apple-clang-21-atos/project-header"));
+        assert_eq!(finding.stack[0].file.as_deref(), Some("function.h"));
+        assert_eq!(finding.stack[0].line, Some(5));
+        // The same line check applies to a UBSan opening, not just frames.
+        let opening = "function.h:6:2: runtime error: failure\nSUMMARY: UndefinedBehaviorSanitizer: undefined-behavior";
+        assert!(names(opening).location.is_none());
+    }
+
+    #[test]
     fn a_module_the_runtime_cannot_name_is_not_a_function() {
         // A call through a null function pointer: the program counter is in
         // no module, and the runtime prints a group where a module would be.
@@ -2072,7 +2160,7 @@ mod tests {
         // without a build identifier after it.
         let resolver = Resolver::new(&SourceContext {
             snapshot: Path::new("/s"),
-            files: &[],
+            files: &BTreeMap::new(),
         });
         for line in [
             "    #0 0x0  (<unknown module>)",
@@ -2595,6 +2683,7 @@ mod tests {
             ("stack", |f| f.stack[0].file = Some("other.c".into())),
             ("stack", |f| f.stack[0].file = Some("/etc/passwd".into())),
             ("stack", |f| f.stack[0].scope = FrameScope::OutsideProject),
+            ("stack", |f| f.stack[2].scope = FrameScope::Project),
             ("stack", |f| f.stack[2].line = Some(1)),
             // A column needs a line.
             ("stack", |f| f.stack[0].line = None),

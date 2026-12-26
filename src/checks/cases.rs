@@ -579,7 +579,6 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
     };
     instrument::check_report_paths(working)?;
     let snapshot = staging.path().join("project");
-    let files = declared(target);
     let mut profiles = Vec::new();
     let mut programs = Vec::new();
     for planned in &plan.profiles {
@@ -637,7 +636,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         if let Some(built) = &built {
             let source = SourceContext {
                 snapshot: &snapshot,
-                files: &files,
+                files: context.source_lines,
             };
             for (index, case) in target.cases.iter().enumerate() {
                 if cancel.load(Ordering::Acquire) {

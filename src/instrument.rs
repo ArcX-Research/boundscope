@@ -1095,9 +1095,10 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
     )?;
     let mut runs = Vec::new();
     if let Some(built) = built {
-        let files = [PathBuf::from(
-            relative.file_name().expect("control file name"),
-        )];
+        let files = BTreeMap::from([(
+            PathBuf::from(relative.file_name().expect("control file name")),
+            diagnostics::line_count(spec.control_source.as_bytes()),
+        )]);
         let context = SourceContext {
             snapshot: source.parent().expect("control directory"),
             files: &files,
@@ -1727,7 +1728,10 @@ mod tests {
     }
 
     fn read(directory: &Path, limit: usize) -> Log {
-        let files = [PathBuf::from("faults.c")];
+        let files = BTreeMap::from([(
+            PathBuf::from("faults.c"),
+            diagnostics::line_count(include_bytes!("../tests/fixtures/diagnostics/faults.c")),
+        )]);
         read_log(
             &Directory::open(directory).unwrap(),
             Some(100),

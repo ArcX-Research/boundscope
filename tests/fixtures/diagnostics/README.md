@@ -51,8 +51,8 @@ compiler; on Linux the runtime found it on that `PATH`.
 
 `canaries/expected.tsv` lists, for every canary report, the sanitizer and the
 kind named on its `SUMMARY:` line. It was produced with `grep` and `sed`, not
-with the parser under test. `canaries/sources.txt` lists the canary source
-file names, which the reports refer to.
+with the parser under test. `canaries/sources.tsv` lists the original canary
+source file names and their physical line counts for resolving bare names.
 
 Paths of the machine that produced the reports were replaced: evidence and
 work directories became `/fixture/...`. Process IDs and addresses are as

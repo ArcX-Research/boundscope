@@ -164,6 +164,8 @@ pub struct Context<'a> {
     /// The evidence being collected. Declared sources are under `project/`;
     /// add files only through [`Staging::capture`].
     pub staging: &'a mut Staging,
+    /// Line counts of the source and header snapshots, relative to the project.
+    pub source_lines: &'a std::collections::BTreeMap<PathBuf, usize>,
     pub isolation: &'a Isolation,
     pub cancel: &'a AtomicBool,
     pub trace: &'a mut Trace,
