@@ -48,10 +48,14 @@ async def main():
                 assert not result.is_error, result
                 baseline = result.structured_content
                 assert baseline["outcome"] == "findings_observed", baseline
-                assert baseline["cases"][0]["findings"][0]["kind"] == "heap-buffer-overflow"
+                assert baseline["findings"][0]["kind"] == "heap-buffer-overflow", baseline
+                assert baseline["findings"][0]["cases"] == ["boundary"], baseline
+                assert baseline["profiles"][0]["controls"] == "verified", baseline
+                assert baseline["profiles"][0]["cases"][0]["status"] == "sanitizer_error", baseline
                 inspected = await session.call_tool("get_report", {"report_id": baseline["id"]})
                 assert not inspected.is_error
-                assert "AddressSanitizer" in inspected.structured_content["cases"][0]["process"]["stderr"]
+                saved_case = inspected.structured_content["evidence"]["profiles"][0]["cases"][0]
+                assert saved_case["findings"][0]["sanitizer"] == "AddressSanitizer", saved_case
                 traced = await session.call_tool("get_trace", {"trace_id": baseline["trace_id"]})
                 assert not traced.is_error, traced
                 assert traced.structured_content["state"] == "report_saved"

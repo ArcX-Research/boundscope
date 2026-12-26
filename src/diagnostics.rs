@@ -329,7 +329,7 @@ impl Resolver {
             }
         }
         // Prefer the longest name when one declared name ends with another.
-        names.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        names.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
         Self { prefix, names }
     }
 
@@ -1129,7 +1129,11 @@ mod tests {
                 .unwrap()
         };
         // The runtime refused its options, lacks a feature, or only warned.
-        for name in ["flag-parsing-failed", "leaks-unsupported", "allocator-warning"] {
+        for name in [
+            "flag-parsing-failed",
+            "leaks-unsupported",
+            "allocator-warning",
+        ] {
             let text = read(name);
             assert!(parse_in(&text, "/s", &[]).is_empty(), "{name}");
             assert!(has_fragment(&text), "{name}");
@@ -1168,7 +1172,10 @@ mod tests {
         );
         assert_eq!(aborted.len(), 1);
         assert_eq!(functions(&aborted[0].stack)[..2], ["store", "main"]);
-        assert_eq!(aborted[0].location.as_ref().unwrap().file, "asan_heap_overflow.c");
+        assert_eq!(
+            aborted[0].location.as_ref().unwrap().file,
+            "asan_heap_overflow.c"
+        );
     }
 
     #[test]
@@ -1207,9 +1214,15 @@ mod tests {
         let (now, then) = (one(current), one(&older));
         assert_eq!(
             then.description.as_deref().unwrap(),
-            now.description.as_deref().unwrap().replace(" after ", " to the right of ")
+            now.description
+                .as_deref()
+                .unwrap()
+                .replace(" after ", " to the right of ")
         );
-        assert_eq!((then.kind, then.cwe, then.fingerprint), (now.kind, now.cwe, now.fingerprint));
+        assert_eq!(
+            (then.kind, then.cwe, then.fingerprint),
+            (now.kind, now.cwe, now.fingerprint)
+        );
     }
 
     #[test]
@@ -1275,13 +1288,27 @@ mod tests {
             region: (!region.is_empty()).then_some(region),
             ..Placement::default()
         };
-        let bad_free = |placement: Placement<'_>| weakness("AddressSanitizer", "bad-free", &placement);
+        let bad_free =
+            |placement: Placement<'_>| weakness("AddressSanitizer", "bad-free", &placement);
         assert_eq!(bad_free(placed(true, "")), Some(590));
-        assert_eq!(bad_free(placed(false, "0 bytes inside of global variable 'g'")), Some(590));
-        assert_eq!(bad_free(placed(false, "8 bytes inside of 16-byte region")), Some(761));
+        assert_eq!(
+            bad_free(placed(false, "0 bytes inside of global variable 'g'")),
+            Some(590)
+        );
+        assert_eq!(
+            bad_free(placed(false, "8 bytes inside of 16-byte region")),
+            Some(761)
+        );
         assert_eq!(bad_free(placed(false, "")), Some(763));
         // No class is claimed where the table has none.
-        for kind in ["TRAP", "ILL", "odr-violation", "use-after-poison", "unknown", "16"] {
+        for kind in [
+            "TRAP",
+            "ILL",
+            "odr-violation",
+            "use-after-poison",
+            "unknown",
+            "16",
+        ] {
             assert_eq!(asan(kind, None), None, "{kind}");
         }
         let ubsan = |kind: &str| weakness("UndefinedBehaviorSanitizer", kind, &facts(None));
@@ -1319,7 +1346,10 @@ mod tests {
         assert_eq!(ubsan("insufficient-object-size"), None);
         assert_eq!(ubsan("heap-buffer-overflow"), None);
         // Other runtimes get rows when their profile is added.
-        assert_eq!(weakness("ThreadSanitizer", "double-free", &facts(None)), None);
+        assert_eq!(
+            weakness("ThreadSanitizer", "double-free", &facts(None)),
+            None
+        );
     }
 
     #[test]

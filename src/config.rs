@@ -675,7 +675,8 @@ mod tests {
         assert!(written.get("tools").is_none() && written.get("isolation").is_none());
 
         // Every later field is refused under the v1 schema name.
-        let edits: [(&str, fn(&mut Value)); 11] = [
+        type Edit = fn(&mut Value);
+        let edits: [(&str, Edit); 11] = [
             ("tools", |d| d["tools"] = json!({})),
             ("isolation", |d| d["isolation"] = json!("off")),
             ("kind", |d| d["targets"][0]["kind"] = json!("cases")),

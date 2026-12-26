@@ -112,6 +112,31 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(missing.returncode, 2)
         self.assertIn("unknown registered target", missing.stderr)
 
+    def test_read_commands_never_create_a_store(self):
+        for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
+            result = self.cli(*command)
+            self.assertEqual(result.returncode, 2, command)
+            self.assertIn("report store does not exist", result.stderr)
+            self.assertFalse(self.store.exists(), command)
+        listed = self.cli("list-targets")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout)["targets"][0]["id"], "fixture")
+        self.assertFalse(self.store.exists())
+
+    def test_a_reader_that_went_away_does_not_change_the_exit_code(self):
+        self.document["targets"][0]["cases"] = [{"id": "oob", "args": ["oob"]}]
+        self.save_config()
+        process = subprocess.Popen([str(CLI), "--config", "targets.json", "--store", str(self.store), "check", "fixture"],
+                                   cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process.stdout.close()
+        errors = process.stderr.read()
+        process.stderr.close()
+        self.assertEqual(process.wait(timeout=60), 1, errors)
+        self.assertIn("could not write the result to standard output", errors)
+        self.assertNotIn("panicked", errors)
+        listed = json.loads(self.cli("list-reports").stdout)["reports"]
+        self.assertEqual([entry["outcome"] for entry in listed], ["findings_observed"])
+
     def test_malformed_protocol_and_initialization(self):
         session = self.session()
         session.raw("{\n")
@@ -154,7 +179,7 @@ class Interfaces(unittest.TestCase):
         self.assertTrue((self.store / "traces" / f"{trace_id}.jsonl").is_file())
         self.assertNotIn(str(self.root), json.dumps(progress))
         until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/case-child/descendant.pid")):
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
         session.send("notifications/cancelled", {"requestId": 40})
@@ -172,7 +197,7 @@ class Interfaces(unittest.TestCase):
         session.initialize()
         session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 10)
         until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/case-child/descendant.pid")):
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
 
@@ -192,9 +217,10 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(trace.returncode, 0, trace.stderr)
         self.assertEqual(json.loads(trace.stdout)["state"], "report_saved")
         self.assertFalse(list(self.store.glob(".work-*")))
-        self.assertEqual(len(report["cases"]), 1)
-        self.assertEqual(report["cases"][0]["status"], "cancelled")
-        child_pid = int(report["cases"][0]["process"]["stdout"].strip())
+        cases = report["evidence"]["profiles"][0]["cases"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["status"], "cancelled")
+        child_pid = int(cases[0]["process"]["stdout"].strip())
         # A killed orphan can briefly remain a zombie until the OS reaps it.
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True).stdout.strip()
         self.assertTrue(not state or state.startswith("Z"), f"descendant still running: {state}")
