@@ -21,6 +21,8 @@ a.out
 *.swp
 *~
 .DS_Store
+/handoff.md
+/HANDOFF.md
 
 # Leftovers of manual sanitizer, fuzzer and coverage runs in the checkout.
 # Anchored to the root so deliberate fixtures under tests/ are never hidden.
