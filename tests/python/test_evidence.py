@@ -86,6 +86,8 @@ class Evidence(unittest.TestCase):
         for key in finding:
             finding[key] = MARKER
         path.write_text(json.dumps(report))
+        # The frozen v1 reader checks listed evidence only.
+        path.with_name(MARKER).write_bytes(b"")
         self.assertTrue(json.loads(self.cli("verify", report_id).stdout)["legacy"])
         run = self.export(report_id, True)
         self.assertTrue(run["properties"]["boundscope.legacy"])
@@ -145,6 +147,44 @@ class Evidence(unittest.TestCase):
             file.write_bytes(previous)
         self.assertEqual(path.read_bytes(), raw)
 
+    def test_offline_commands_reject_unlisted_v2_entries_even_with_a_matching_digest(self):
+        self.source.write_text("int main(void) { return 0; }\n")
+        report_id = self.check(["safe"], 0)["id"]
+        saved = self.store / report_id
+        pin = sha256((saved / "report.json").read_bytes()).hexdigest()
+        verify = ("verify", report_id, "--expected-sha256", pin)
+        self.source.unlink()
+        self.config.unlink()
+        # Verification covers this report directory, not its siblings.
+        (self.store / MARKER).write_bytes(b"")
+        self.assertEqual(json.loads(self.cli(*verify).stdout)["anchor"], "digest_matched")
+
+        def rejected():
+            for args in (verify, ("export", report_id, "--format", "sarif")):
+                result = self.cli(*args, code=2)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"directory entries differ from the manifest", result.stderr)
+
+        extra = saved / MARKER
+        extra.touch()
+        rejected()
+        extra.unlink()
+        directory = saved / "project" / MARKER
+        directory.mkdir()
+        rejected()
+        directory.rmdir()
+        link = saved / "inputs" / MARKER
+        link.symlink_to(self.store / MARKER)
+        rejected()
+        link.unlink()
+        pipe = saved / "streams" / "asan-ubsan" / "controls" / MARKER
+        os.mkfifo(pipe)
+        rejected()
+        pipe.unlink()
+
+        self.assertEqual(json.loads(self.cli(*verify).stdout)["anchor"], "digest_matched")
+        self.assertEqual(self.export(report_id, True)["results"], [])
+
     def test_incomplete_with_findings_stays_incomplete(self):
         shutil.copy(FIXTURES / "c/cases.c", self.source)
         summary = self.check(["oob", "flood"], 1)
@@ -170,6 +210,11 @@ class Evidence(unittest.TestCase):
         self.assertEqual(run["properties"]["boundscope.outcome"], "no_errors_observed")
         self.assertEqual(run["properties"]["boundscope.baselineReportId"], baseline)
         self.assertEqual(json.loads(self.cli("verify", current).stdout)["baseline_checked"], baseline)
+        extra = self.store / baseline / MARKER
+        extra.write_bytes(b"")
+        self.assertIn(b"baseline_unreadable", self.cli("verify", current, code=2).stderr)
+        self.assertEqual(self.cli("export", current, "--format", "sarif", code=2).stdout, b"")
+        extra.unlink()
         (self.store / baseline).rename(self.root / "set-aside")
         self.assertIn(b"baseline_absent", self.cli("verify", current, code=2).stderr)
         self.assertEqual(self.cli("export", current, "--format", "sarif", code=2).stdout, b"")

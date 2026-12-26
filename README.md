@@ -253,7 +253,12 @@ outcome and the findings.**
 
 `verify` checks the saved definition, the files listed in the report and
 the consistency of the recorded outcome. It can succeed for a failed build
-or a cancelled run. By default the result says `anchor: unanchored`. Someone
+or a cancelled run. For v2 reports, both commands reject extra files,
+directories, symbolic links and other unlisted entries anywhere inside
+the report directory, even when the report digest matches. Keep notes
+and exports outside that directory. Version 1 checks only listed files.
+
+By default the result says `anchor: unanchored`. Someone
 with write access can replace the report and its evidence consistently.
 Keep the original `report_sha256` separately in a trusted location. To
 check the exact bytes of `report.json` later, replace `DIGEST` below with
@@ -671,7 +676,7 @@ Schema validator pinned in the test requirements. With the environment
 from [the test requirements](tests/python/requirements.txt) active, run
 `cargo build --locked` and `python tests/python/test_evidence.py`. The
 tests validate real exports against the [OASIS SARIF 2.1.0 schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json)
-from a local copy. Expect four passing tests.
+from a local copy. Expect five passing tests.
 
 After building the debug binaries and installing the test requirements, run
 `python tests/python/test_mcp_scale.py` for a two-client check. Expect one
