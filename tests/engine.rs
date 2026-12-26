@@ -6,6 +6,7 @@ use boundscope::{
     checks::cases::Observation,
     config::Catalog,
     diagnostics::FrameScope,
+    export,
     instrument::Profile,
     model::{CaseStatus, Execution, Limitation, Outcome},
     process::Termination,
@@ -310,6 +311,14 @@ fn incomplete_executions_never_become_clean_results() {
     assert!(built(&timeout));
     assert_eq!(timeout.outcome, Outcome::Incomplete);
     assert_eq!(cases(&timeout)[0].status, CaseStatus::TimedOut);
+    let (sarif, complete) = export::sarif(fixture.store(), &timeout.id).unwrap();
+    assert!(!complete);
+    let doc: Value = serde_json::from_slice(&sarif).unwrap();
+    assert_eq!(
+        doc["runs"][0]["invocations"][0]["executionSuccessful"],
+        false
+    );
+    assert_eq!(doc["runs"][0]["results"], json!([]));
     // The limit of a case is not the limit of the profile's control: the
     // instruments are verified however short the cases are meant to be.
     assert_eq!(
@@ -635,4 +644,13 @@ fn cancellation_stops_active_processes_and_saves_incomplete_evidence() {
     // The saved evidence reads back as what it is: cancelled, never clean.
     let saved = fixture.store().load(&report.id).unwrap();
     assert_eq!(saved.execution, Execution::Cancelled);
+    let (sarif, complete) = export::sarif(fixture.store(), &saved.id).unwrap();
+    assert!(!complete);
+    let doc: Value = serde_json::from_slice(&sarif).unwrap();
+    let invocation = &doc["runs"][0]["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    assert_eq!(
+        invocation["toolExecutionNotifications"][0]["descriptor"]["id"],
+        "boundscope/cancelled"
+    );
 }

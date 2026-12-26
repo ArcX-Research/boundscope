@@ -4,6 +4,7 @@ pub mod checks;
 pub mod config;
 pub mod diagnostics;
 pub mod engine;
+pub mod export;
 pub mod files;
 pub mod instrument;
 pub mod isolation;
