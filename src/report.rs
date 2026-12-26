@@ -490,6 +490,12 @@ impl Store {
 
     /// Load and verify a report of any supported format. Errors name the report.
     pub fn load_any(&self, id: &str) -> Result<Saved> {
+        self.load_with_bytes(id).map(|(saved, _)| saved)
+    }
+
+    /// Bind an export or offline digest to the exact bytes checked by the
+    /// reader. Never reopen report.json after checking it.
+    pub(crate) fn load_with_bytes(&self, id: &str) -> Result<(Saved, Vec<u8>)> {
         if !valid_report_id(id) {
             return Err("report ID must be 32 lowercase hexadecimal characters".into());
         }
@@ -499,13 +505,13 @@ impl Store {
     /// Read and verify one report. With `baseline`, a retest's comparison is
     /// also held to the baseline it names. The baseline itself is read
     /// without that step, so one call verifies at most two reports.
-    fn read(&self, id: &str, baseline: bool) -> Result<Saved> {
+    fn read(&self, id: &str, baseline: bool) -> Result<(Saved, Vec<u8>)> {
         (|| {
             let dir = Directory::open(&self.root)?.directory(Path::new(id))?;
             let bytes = dir.read(Path::new("report.json"), REPORT_BYTES)?;
             let header: Header =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid saved report")?;
-            match header.schema.as_str() {
+            let saved = match header.schema.as_str() {
                 report_v1::SCHEMA => {
                     report_v1::load(&dir, id, &bytes).map(|r| Saved::V1(Box::new(r)))
                 }
@@ -517,7 +523,8 @@ impl Store {
                     Ok(Saved::V2(Box::new(report)))
                 }
                 _ => Err("saved report identity/schema mismatch".into()),
-            }
+            }?;
+            Ok((saved, bytes))
         })()
         .map_err(|error: String| format!("report {id}: {error}"))
     }
@@ -531,7 +538,7 @@ impl Store {
             return Ok(());
         };
         let id = &comparison.baseline_report_id;
-        let state = match self.read(id, false) {
+        let state = match self.read(id, false).map(|(saved, _)| saved) {
             Ok(Saved::V2(baseline)) => {
                 if baseline.definition_sha256 != report.definition_sha256 {
                     return Err("saved comparison names a baseline with another definition".into());

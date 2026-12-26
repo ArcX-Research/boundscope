@@ -1,6 +1,7 @@
 use boundscope::{
     Result,
     engine::{self, Engine},
+    export,
     instrument::Profile,
     report::Store,
     stream::{StreamName, StreamRef, StreamSource},
@@ -42,6 +43,19 @@ enum Action {
     Retest { report_id: String },
     /// Inspect a saved report and verify its source/input fingerprints.
     Report { report_id: String },
+    /// Check saved evidence offline. Exit 0 means consistent, even for a finding.
+    Verify {
+        report_id: String,
+        /// Also compare report.json against this independent SHA-256 digest.
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
+    /// Write SARIF 2.1.0. Incomplete executions produce a document and exit 2.
+    Export {
+        report_id: String,
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+    },
     /// List saved report summaries, newest first.
     ListReports {
         #[arg(long, default_value_t = 20)]
@@ -66,6 +80,11 @@ enum Action {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum ExportFormat {
+    Sarif,
 }
 
 /// The process whose output to print: exactly one of these.
@@ -100,6 +119,7 @@ impl Source {
 /// What a command prints: a JSON document, or the exact bytes of a stream.
 enum Printed {
     Json(serde_json::Value),
+    EncodedJson(Vec<u8>),
     Raw(Vec<u8>),
 }
 
@@ -188,6 +208,24 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
         Action::Report { report_id } => {
             (json(&Store::open(&args.store)?.load_any(&report_id)?)?, 0)
         }
+        Action::Verify {
+            report_id,
+            expected_sha256,
+        } => (
+            export::verify(
+                &Store::open(&args.store)?,
+                &report_id,
+                expected_sha256.as_deref(),
+            )?,
+            0,
+        ),
+        Action::Export {
+            report_id,
+            format: ExportFormat::Sarif,
+        } => {
+            let (bytes, complete) = export::sarif(&Store::open(&args.store)?, &report_id)?;
+            return Ok((Printed::EncodedJson(bytes), if complete { 0 } else { 2 }));
+        }
         Action::ListReports { limit } => (
             serde_json::json!({"reports": Store::open(&args.store)?.list(limit)?}),
             0,
@@ -267,6 +305,7 @@ fn main() {
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
                     writeln!(out, "{text}")
                 }
+                Printed::EncodedJson(bytes) => out.write_all(&bytes),
                 // A stream is evidence: a file or a pipe receives its bytes
                 // exactly as captured. A terminal would act on them.
                 Printed::Raw(bytes) if out.is_terminal() => out.write_all(&visible(&bytes)),

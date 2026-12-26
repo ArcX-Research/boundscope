@@ -166,6 +166,55 @@ JSON. Since then the `compiler` phase became `toolchain`, a `controls` phase
 runs before each build, a case that a sanitizer stops exits with code 97, and
 `sanitizer_log_incomplete` joined the case statuses.
 
+## Check and export evidence offline
+
+On the machine where you want to review the buffer example, use the saved
+store alone. Neither command builds or runs the program.
+
+```sh
+target/debug/boundscope --store build/readme-demo/reports verify BASELINE_ID
+target/debug/boundscope --store build/readme-demo/reports \
+  export BASELINE_ID --format sarif > build/readme-demo/buffer.sarif
+```
+
+Both commands exit **0** for the original buffer example. `verify` returns
+`integrity: consistent`, `outcome: findings_observed` and a `report_sha256`.
+The SARIF 2.1.0 document has one result for `boundary` at `c/buffer.c:13`.
+The invocation succeeded because the check finished. **Always inspect the
+outcome and the findings.**
+
+`verify` checks the saved definition, the files listed in the report and
+the consistency of the recorded outcome. It can succeed for a failed build
+or a cancelled run. By default the result says `anchor: unanchored`. Someone
+with write access can replace the report and its evidence consistently.
+Keep the original `report_sha256` separately in a trusted location. To
+check the exact bytes of `report.json` later, replace `DIGEST` below with
+that earlier value.
+
+```sh
+target/debug/boundscope --store build/readme-demo/reports \
+  verify BASELINE_ID --expected-sha256 DIGEST
+```
+
+Expect `anchor: digest_matched` on a match and exit **2** on a mismatch.
+The digest covers one report and its manifest. It cannot authenticate the
+producer or establish that other reports or traces are present. For a v2
+retest, both commands require its immediate baseline to check the comparison.
+To check the baseline against its own saved digest, verify it separately.
+
+SARIF keeps relative file names, source digests, stack frames, candidate CWE
+identifiers, fingerprints and case statuses. File URIs are relative to the
+registered root. Review names before sharing. Raw output, source contents,
+arguments and compiler paths stay out. Version 1 uses its older checks.
+Its diagnostics appear as generic review warnings because they came from
+program output.
+
+For an incomplete or cancelled execution, `export` writes SARIF with
+`executionSuccessful: false` and an error notification, then exits **2**.
+Do not publish that file as a completed scan. Findings observed before the
+interruption are included. Invalid evidence and exports over 25,000 results
+or 9,000,000 uncompressed bytes fail with exit **2** before writing a document.
+
 ## Read a result
 
 For `check` and `retest`, exit code **0** means `no_errors_observed`, **1** means `findings_observed`, and
@@ -408,6 +457,13 @@ Tests register `/usr/bin/clang`; set `BOUNDSCOPE_TEST_CLANG` to use another
 Clang. A test that needs something the machine lacks prints
 `SKIPPED: <capability> not available`. List capabilities in `BOUNDSCOPE_REQUIRE`
 (`clang-sanitizers,clang-cxx,llvm-symbolizer`) to make a missing one fail.
+
+The [offline export tests](tests/python/test_evidence.py) use the JSON
+Schema validator included with the test MCP client. With the environment
+from [the test requirements](tests/python/requirements.txt) active, run
+`cargo build --locked` and `python tests/python/test_evidence.py`. The
+tests validate real exports against the [OASIS SARIF 2.1.0 schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json)
+from a local copy. Expect four passing tests.
 
 Start with [the engine](src/engine.rs), [process handling](src/process.rs), or
 [tracing](src/trace.rs) to understand the implementation.
