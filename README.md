@@ -190,6 +190,38 @@ was saved. Check its state before asking for a report.
 `--compact` writes JSON results on one line. Raw stream output keeps its
 usual byte and terminal handling.
 
+### Use the CLI with an AI agent
+
+Add `--agent` to get one compact JSON document on standard output, including
+when a command fails. Keep reading standard error for trace announcements.
+
+```sh
+target/debug/boundscope --agent --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports check buffer-demo
+target/debug/boundscope --agent check
+```
+
+The first command exits **1** on the original example and **0** after the
+edit above. The second deliberately omits the target. It exits **64** with
+`error.code` set to `invalid_arguments`. Errors also carry `message`,
+`retryable` and, when available, `trace_id`.
+
+| Exit | Meaning with `--agent` |
+| --- | --- |
+| 0 | The command succeeded. Only `check` and `retest` describe a quiet execution here. |
+| 1 | A finding was observed. Read `execution` to see if the run finished. |
+| 2 | Incomplete check without findings, unsuccessful probe, incomplete export, failed output write or other operation failure. |
+| 64 | Invalid arguments, unknown target or a request for a raw stream. |
+| 78 | Invalid configuration, unavailable store, failed compiler identification during execution or a trace ID file that could not be published. |
+
+In this mode, `list-targets` omits paths, input bytes and arguments.
+`report` returns a summary for both report versions. Unreadable list entries
+use `unreadable_report` or `unreadable_trace`. For raw output use `stream`
+without `--agent`, or request a [stream page over MCP](#use-with-an-ai-agent).
+Exports keep the SARIF format. Check for an `error` object before saving
+an export as SARIF. If the output pipe closes, use the trace ID to see
+whether a report was saved.
+
 ## Read the evidence
 
 The full report holds the definition that was executed, the identity of the
@@ -351,15 +383,18 @@ authenticate its exact bytes.
 
 ## Read a result
 
-For `check` and `retest`, exit code **0** means `no_errors_observed`, **1** means `findings_observed`, and
-**2** means an error or an `incomplete` check. Always read `execution`
-(`complete`, `incomplete` or `cancelled`) as well as `outcome`.
+For `check` and `retest`, exit **0** means `no_errors_observed` and **1**
+means `findings_observed`. A finding keeps exit **1** even if a later case
+times out or the run is cancelled. Always read `execution` (`complete`,
+`incomplete` or `cancelled`) alongside `outcome`. Exit **2** covers incomplete
+checks without findings and command errors. [Agent mode](#use-the-cli-with-an-ai-agent)
+distinguishes usage and setup errors with two additional codes.
 
 | `outcome` | Meaning |
 | --- | --- |
 | `findings_observed` | A sanitizer reported at least one error. |
 | `no_errors_observed` | Every required profile ran with verified controls, and every case finished without a report. |
-| `incomplete` | Anything else: a failed build, an unfinished case, a failed control, an unsupported required profile, or a cancelled run. Never a pass. |
+| `incomplete` | No finding was recorded and the check could not finish with verified evidence. This includes a failed build or control, an unfinished case, an unsupported required profile or cancellation. Never a pass. |
 
 Before a profile's cases run, Boundscope builds a small program of its own with
 the same flags and runs it in the same environment. Its known faults must be

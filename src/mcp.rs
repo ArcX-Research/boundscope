@@ -1,8 +1,8 @@
 use crate::{
     Result,
+    agent::Error,
     config::CONFIG_BYTES,
     engine::{Engine, Request},
-    report::valid_report_id,
     trace,
 };
 use serde::Deserialize;
@@ -50,70 +50,14 @@ fn tool_result(result: Result<Value>, trace_id: Option<&str>) -> Value {
             json!({"content":[{"type":"text", "text":text}],"structuredContent":value,"isError":false})
         }
         Err(reason) => {
-            // Engine and store errors are local diagnostics. Only closed
-            // codes and validated process facts can cross this boundary.
-            let (code, message, retryable) = match reason.as_str() {
-                views::INVALID => (
-                    "invalid_arguments",
-                    "Review the tool's input schema.",
-                    false,
-                ),
-                views::LARGE => (
-                    "response_too_large",
-                    "Request a smaller page, a single case or a summary.",
-                    false,
-                ),
-                "reads busy" => ("read_queue_full", "Wait for pending reads.", true),
-                "busy" => (
-                    "check_already_active",
-                    "Wait for the running check or cancel it.",
-                    true,
-                ),
-                s if s.starts_with("unknown registered target:") => (
-                    "unknown_target",
-                    "Use list_targets to select a registered target.",
-                    false,
-                ),
-                s if s.starts_with("registered definition or compiler changed") => {
-                    ("definition_changed", "Start a new check.", false)
-                }
-                s if s.starts_with("analyze is not available")
-                    || s.starts_with("prove is not available")
-                    || s.starts_with("fuzz is not available") =>
-                {
-                    ("unavailable", "Operation unavailable in this build.", false)
-                }
-                s if s.starts_with("compiler ") => {
-                    ("compiler_error", "Compiler identification failed.", false)
-                }
-                _ => (
-                    "operation_failed",
-                    "No usable result. Check configuration and evidence locally.",
-                    false,
-                ),
+            let error = match reason.as_str() {
+                views::INVALID => Error::InvalidArguments,
+                views::LARGE => Error::ResponseTooLarge,
+                "reads busy" => Error::ReadQueueFull,
+                "busy" => Error::AlreadyActive,
+                _ => Error::engine(&reason),
             };
-            let mut error = json!({"code":code,"message":message,"retryable":retryable});
-            // Use only the engine announcement or a verified task trace.
-            // A busy rejection has no trace of its own.
-            if let Some(id) = trace_id.filter(|id| valid_report_id(id)) {
-                let field = if code == "check_already_active" {
-                    "active_trace_id"
-                } else {
-                    "trace_id"
-                };
-                error[field] = json!(id);
-            }
-            if code == "compiler_error" {
-                if let Some(exit) = reason
-                    .split_once("(exited) exit code ")
-                    .and_then(|(_, tail)| tail.split('.').next()?.parse::<i32>().ok())
-                {
-                    error["message"] =
-                        json!(format!("Compiler probe failed (exited) exit code {exit}"));
-                    error["exit_code"] = json!(exit);
-                }
-            }
-            let content = json!({"error":error});
+            let content = error.document(trace_id);
             json!({"content":[{"type":"text","text":content.to_string()}],"isError":true})
         }
     }

@@ -203,7 +203,7 @@ pub(crate) fn valid_origin(version: &str, os: &str, architecture: &str) -> bool 
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub(crate) fn valid_digest(value: &str) -> bool {
+pub fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

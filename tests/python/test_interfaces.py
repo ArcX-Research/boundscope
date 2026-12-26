@@ -329,6 +329,24 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"could not write the result to standard output", result.stderr)
 
+    def test_agent_mode_handles_closed_stdout_for_results_and_errors(self):
+        for args in (["list-targets"], ["check"], ["check", "fixture"]):
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                os.close(reader)
+                try:
+                    result = subprocess.run([str(CLI), "--agent", "--store", str(self.store), *args], cwd=self.root, stdout=writer,
+                                            stderr=subprocess.PIPE, timeout=60)
+                finally:
+                    os.close(writer)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(b"panicked", result.stderr)
+        # The write failed, but the quiet observation was published.
+        report_id = re.search(rb"boundscope: trace ([a-f0-9]{32})", result.stderr)[1].decode()
+        saved = self.cli("--agent", "report", report_id)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(json.loads(saved.stdout)["outcome"], "no_errors_observed")
+
     def test_a_blocked_read_command_keeps_default_signal_actions(self):
         # Write more than fits in a pipe. Readiness tells us the CLI
         # reached the write, after any signal handlers were installed.
@@ -478,6 +496,10 @@ class Interfaces(unittest.TestCase):
         original = self.cli("report", report_id)
         self.assertEqual(original.returncode, 0)
         self.assertIn("AddressSanitizer", original.stdout)
+        agent = self.cli("report", report_id, "--agent")
+        self.assertEqual(agent.returncode, 0)
+        self.assertEqual(json.loads(agent.stdout)["finding_count"], 1)
+        self.assertNotIn("AddressSanitizer", agent.stdout)
 
     def test_malformed_protocol_and_initialization(self):
         session = self.session()

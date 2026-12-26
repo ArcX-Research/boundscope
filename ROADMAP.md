@@ -9,6 +9,8 @@
 - [x] Expose the shared engine through the CLI and MCP, with cancellation.
 - [x] Announce a durable trace ID before each check or retest, optionally
   publish it in a new file, and offer compact JSON output for AI agents.
+- [x] Provide an opt-in CLI mode with typed JSON errors and distinct exit
+  codes for usage and setup failures.
 - [x] Support MCP discovery and the legacy handshake, task status across
   processes, bounded structured results and explicit stream pages.
 - [x] Verify fault/control pairs, limits, malformed inputs, and official MCP use.

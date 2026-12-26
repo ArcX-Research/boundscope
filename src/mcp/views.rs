@@ -244,17 +244,7 @@ pub(super) fn page(value: &mut Value, key: &str, offset: usize) -> Result<()> {
 
 pub(super) fn targets(engine: &Engine, offset: usize) -> Result<Value> {
     let catalog = crate::config::Catalog::load(&engine.config)?;
-    let targets:Vec<_> = catalog.targets.iter().map(|target| {
-        let cases:Vec<_> = target.cases.iter().map(|case| json!({
-            "id":case.id,"argument_count":case.args.len(),"expects_stdout":case.expect.is_some(),
-            "input":if case.stdin_file.is_some() {"file"} else if case.stdin_base64.is_some() {"base64"} else if !case.stdin.is_empty() {"text"} else {"empty"}
-        })).collect();
-        json!({"id":target.id,"kind":target.kind,"language":target.language,"standard":target.standard(),
-            "profiles":target.profiles,"optional_profiles":target.optional_profiles,
-            "cases":cases,"source_count":target.sources.len(),"protected_count":target.protected.len(),
-            "limits":target.limits})
-    }).collect();
-    let mut list = json!({"targets":targets,"isolation":catalog.isolation});
+    let mut list = crate::agent::targets(&catalog);
     page(&mut list, "targets", offset)?;
     Ok(list)
 }

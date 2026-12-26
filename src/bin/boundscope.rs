@@ -1,9 +1,11 @@
 use boundscope::{
     Result,
+    agent::{self, Error},
+    config::{Catalog, identifier},
     engine::{self, Engine, Request},
     export,
     instrument::Profile,
-    report::Store,
+    report::{Store, valid_digest, valid_report_id},
     stream::{StreamName, StreamRef, StreamSource},
     trace,
 };
@@ -27,6 +29,9 @@ struct Args {
     /// Print JSON results on one line. Raw streams retain their exact bytes.
     #[arg(long, global = true)]
     compact: bool,
+    /// Emit one compact JSON result or typed error. Raw streams are unavailable.
+    #[arg(long, global = true)]
+    agent: bool,
     #[command(subcommand)]
     command: Action,
 }
@@ -242,10 +247,116 @@ fn publish_trace_id(store: &Store, path: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run one command. Commands that only read open an existing store and never
-/// create one; commands that execute create it.
-fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
+struct Failure {
+    detail: String,
+    kind: Error,
+    trace_id: Option<String>,
+}
+
+impl From<String> for Failure {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            kind: Error::Failed,
+            trace_id: None,
+        }
+    }
+}
+
+fn classify(kind: Error) -> impl FnOnce(String) -> Failure {
+    move |detail| Failure {
+        kind,
+        ..detail.into()
+    }
+}
+
+// A valid CLI invocation is independent of whether its store and catalog exist.
+fn valid_agent_request(action: &Action) -> bool {
+    match action {
+        Action::Stream { .. } => false,
+        Action::Check { target, .. } | Action::Analyze { target } => identifier(target),
+        Action::Trace { trace_id } => valid_report_id(trace_id),
+        Action::Retest { report_id, .. }
+        | Action::Attest { report_id, .. }
+        | Action::VerifyAttestation { report_id, .. }
+        | Action::Report { report_id }
+        | Action::Export { report_id, .. } => valid_report_id(report_id),
+        Action::Verify {
+            report_id,
+            expected_sha256,
+        } => valid_report_id(report_id) && expected_sha256.as_deref().is_none_or(valid_digest),
+        Action::ListTraces { limit } | Action::ListReports { limit } => (1..=100).contains(limit),
+        Action::Keygen { .. } | Action::Doctor | Action::ListTargets => true,
+    }
+}
+
+// The trace records the failing phase without the configuration, tool output
+// or arguments. Missing or cancelled evidence stays an operational failure.
+fn run_error(store: &Store, id: Option<&str>, detail: &str) -> Error {
+    use trace::{Event, Phase};
+    let Some(view) = id.and_then(|id| trace::load(store, id).ok()) else {
+        return Error::Failed;
+    };
+    match view.events.last().map(|event| &event.detail) {
+        Some(Event::Failed {
+            phase,
+            cancelled: false,
+            ..
+        }) => match (phase, Error::engine(detail)) {
+            (Phase::Configuration, Error::UnknownTarget) => Error::UnknownTarget,
+            (Phase::Configuration | Phase::Isolation, _) => Error::Configuration,
+            (Phase::Toolchain, Error::Failed) => Error::Compiler(None),
+            (_, kind) => kind,
+        },
+        _ => Error::Failed,
+    }
+}
+
+/// Run one command. Only commands that execute create a store.
+fn execute(args: Args, cancel: &AtomicBool) -> std::result::Result<(Printed, i32), Failure> {
     let json = |value: &dyn erased::Json| value.to_json();
+    let store = || Store::open(&args.store).map_err(classify(Error::Store));
+    let engine =
+        || Engine::new(args.config.clone(), args.store.clone()).map_err(classify(Error::Store));
+    let run = |request: Request, path: Option<PathBuf>| {
+        let engine = engine()?;
+        let mut trace_id = None;
+        let mut trace_file_failed = false;
+        let report = engine
+            .execute(&request, cancel, &mut |id| {
+                trace_id = Some(id.to_owned());
+                if args.agent || !matches!(request, Request::Analyze { .. }) {
+                    announce(&engine.store, path.as_deref(), id)
+                        .inspect_err(|_| trace_file_failed = true)?;
+                }
+                Ok(())
+            })
+            .map_err(|detail| {
+                let kind = if trace_file_failed {
+                    Error::TraceFile
+                } else if args.agent {
+                    run_error(&engine.store, trace_id.as_deref(), &detail)
+                } else {
+                    Error::Failed
+                };
+                Failure {
+                    detail,
+                    kind,
+                    trace_id,
+                }
+            })?;
+        Ok::<_, Failure>((report.summary(), report.outcome.exit_code()))
+    };
+    let listing = |mut entries: Vec<serde_json::Value>, code: &str| {
+        if args.agent {
+            for entry in &mut entries {
+                if entry.get("error").is_some() {
+                    entry["error"] = serde_json::json!(code);
+                }
+            }
+        }
+        entries
+    };
     let (value, code) = match args.command {
         Action::Stream {
             report_id,
@@ -253,95 +364,75 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
             name,
             profile,
         } => {
-            let bytes = stream(
-                &Store::open(&args.store)?,
-                &report_id,
-                source.stream(),
-                name,
-                profile,
-            )?;
+            let bytes = stream(&store()?, &report_id, source.stream(), name, profile)?;
             return Ok((Printed::Raw(bytes), 0));
         }
         Action::Doctor => {
-            let view = Engine::new(args.config, args.store)?.capabilities(cancel)?;
+            let view = engine()?
+                .capabilities(cancel)
+                .map_err(classify(Error::Configuration))?;
             (json(&view)?, if view.verified() { 0 } else { 2 })
         }
         Action::Keygen { out } => (export::attest::keygen(&out)?, 0),
-        Action::Attest { report_id, key } => (
-            export::attest::sign(&Store::open(&args.store)?, &report_id, &key)?,
-            0,
-        ),
+        Action::Attest { report_id, key } => {
+            (export::attest::sign(&store()?, &report_id, &key)?, 0)
+        }
         Action::VerifyAttestation {
             report_id,
             envelope,
             public_key,
         } => (
-            export::attest::verify(
-                &Store::open(&args.store)?,
-                &report_id,
-                &envelope,
-                &public_key,
-            )?,
+            export::attest::verify(&store()?, &report_id, &envelope, &public_key)?,
             0,
         ),
+        Action::ListTargets if args.agent => {
+            let catalog = Catalog::load(&args.config).map_err(classify(Error::Configuration))?;
+            (agent::targets(&catalog), 0)
+        }
         Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
-        Action::Trace { trace_id } => (
-            json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,
-            0,
-        ),
-        Action::ListTraces { limit } => (
-            serde_json::json!({"traces": trace::list(&Store::open(&args.store)?, limit)?}),
-            0,
-        ),
+        Action::Trace { trace_id } => (json(&trace::load(&store()?, &trace_id)?)?, 0),
+        Action::ListTraces { limit } => {
+            let traces = listing(trace::list(&store()?, limit)?, "unreadable_trace");
+            (serde_json::json!({"traces": traces}), 0)
+        }
         Action::Report { report_id } => {
-            (json(&Store::open(&args.store)?.load_any(&report_id)?)?, 0)
+            let saved = store()?.load_any(&report_id)?;
+            (
+                if args.agent {
+                    saved.summary()
+                } else {
+                    json(&saved)?
+                },
+                0,
+            )
         }
         Action::Verify {
             report_id,
             expected_sha256,
         } => (
-            export::verify(
-                &Store::open(&args.store)?,
-                &report_id,
-                expected_sha256.as_deref(),
-            )?,
+            export::verify(&store()?, &report_id, expected_sha256.as_deref())?,
             0,
         ),
         Action::Export {
             report_id,
             format: ExportFormat::Sarif,
         } => {
-            let (bytes, complete) = export::sarif(&Store::open(&args.store)?, &report_id)?;
+            let (bytes, complete) = export::sarif(&store()?, &report_id)?;
             return Ok((Printed::EncodedJson(bytes), if complete { 0 } else { 2 }));
         }
-        Action::ListReports { limit } => (
-            serde_json::json!({"reports": Store::open(&args.store)?.list(limit)?}),
-            0,
-        ),
+        Action::ListReports { limit } => {
+            let reports = listing(store()?.list(limit)?, "unreadable_report");
+            (serde_json::json!({"reports": reports}), 0)
+        }
         Action::Check {
             target,
             trace_id_file,
-        } => {
-            let engine = Engine::new(args.config, args.store)?;
-            let report = engine.execute(&Request::Check { target }, cancel, &mut |id| {
-                announce(&engine.store, trace_id_file.as_deref(), id)
-            })?;
-            (report.summary(), report.outcome.exit_code())
-        }
-        Action::Analyze { target } => {
-            let report = Engine::new(args.config, args.store)?.analyze(&target, cancel)?;
-            (report.summary(), report.outcome.exit_code())
-        }
+        } => run(Request::Check { target }, trace_id_file)?,
+        Action::Analyze { target } => run(Request::Analyze { target }, None)?,
         Action::Retest {
             report_id,
             trace_id_file,
-        } => {
-            let engine = Engine::new(args.config, args.store)?;
-            let report = engine.execute(&Request::Retest { report_id }, cancel, &mut |id| {
-                announce(&engine.store, trace_id_file.as_deref(), id)
-            })?;
-            (report.summary(), report.outcome.exit_code())
-        }
+        } => run(Request::Retest { report_id }, trace_id_file)?,
     };
     Ok((Printed::Json(value), code))
 }
@@ -368,14 +459,43 @@ fn diagnostic(message: &str) {
     }
 }
 
+fn reply(value: serde_json::Value, code: i32) -> ! {
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{value}").and_then(|()| out.flush()).is_err() {
+        diagnostic("boundscope: could not write the result to standard output\n");
+        std::process::exit(2);
+    }
+    std::process::exit(code)
+}
+
 fn main() {
     let args = Args::try_parse().unwrap_or_else(|error| {
+        // A parse failure has no Args. Respect the option terminator even
+        // when a later positional value literally spells the flag.
+        if std::env::args_os()
+            .skip(1)
+            .take_while(|arg| arg != "--")
+            .any(|arg| arg == "--agent")
+        {
+            use clap::error::ErrorKind;
+            match error.kind() {
+                ErrorKind::DisplayHelp => reply(serde_json::json!({"help":error.to_string()}), 0),
+                ErrorKind::DisplayVersion => {
+                    reply(serde_json::json!({"version":env!("CARGO_PKG_VERSION")}), 0)
+                }
+                _ => reply(Error::Usage.document(None), 64),
+            }
+        }
         if !error.use_stderr() {
             error.exit();
         }
         diagnostic(&error.to_string());
         std::process::exit(error.exit_code());
     });
+    let agent = args.agent;
+    if agent && !valid_agent_request(&args.command) {
+        reply(Error::Usage.document(None), 64);
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     // Read commands have no active process to cancel. Leave their signal
     // handling alone so even a blocked write can be interrupted.
@@ -385,11 +505,14 @@ fn main() {
     );
     if saves_report || matches!(args.command, Action::Doctor) {
         if let Err(e) = boundscope::process::install_supervisor(cancel.clone()) {
+            if agent {
+                reply(Error::Failed.document(None), 2);
+            }
             diagnostic(&format!("boundscope: {e}\n"));
             std::process::exit(2);
         }
     }
-    let compact = args.compact;
+    let compact = agent || args.compact;
     let exit = match execute(args, &cancel) {
         Ok((printed, code)) => {
             let mut out = std::io::stdout().lock();
@@ -410,16 +533,26 @@ fn main() {
                 diagnostic(&format!(
                     "boundscope: could not write the result to standard output: {error}\n"
                 ));
-                // Checks and retests have a saved verdict. For read-only
-                // commands the write itself is the entire result.
-                if !saves_report {
+                // Agent mode requires delivery of a complete JSON document.
+                // The ordinary CLI retains a saved verdict on a broken pipe.
+                if agent || !saves_report {
                     std::process::exit(2);
                 }
             }
             code
         }
         Err(error) => {
-            diagnostic(&format!("boundscope: {error}\n"));
+            if agent {
+                let code = match error.kind {
+                    Error::Usage | Error::UnknownTarget => 64,
+                    Error::Configuration | Error::Store | Error::Compiler(_) | Error::TraceFile => {
+                        78
+                    }
+                    _ => 2,
+                };
+                reply(error.kind.document(error.trace_id.as_deref()), code)
+            }
+            diagnostic(&format!("boundscope: {}\n", error.detail));
             2
         }
     };
