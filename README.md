@@ -147,7 +147,9 @@ target/debug/boundscope --store build/readme-demo/reports \
 Expect the sanitizer's own report of the `heap-buffer-overflow`, with
 addresses and both stacks. Use `--name stdout` or `--name stderr` for what the
 case printed, and `--build` in place of `--case` for the compiler's output.
-An empty stream prints nothing and exits **0**.
+An empty stream prints nothing and exits **0**. A file or a pipe receives the
+exact bytes. A terminal is shown every byte other than printable ASCII,
+newlines and tabs as `\xNN`, so that program output cannot control it.
 
 Use `list-reports` to find saved reports and `list-traces` to find attempts that
 failed before saving a report. One unreadable entry is listed with its `id` and

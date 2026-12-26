@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import pty
 import queue
 import re
+import select
 import subprocess
 import tempfile
 import threading
@@ -360,6 +362,28 @@ int main(int argc, char **argv) {
         log = self.stream(found["id"], "--case", "bug", "--name", "sanitizer_log").stdout
         self.assertIn(b"AddressSanitizer: heap-buffer-overflow", log)
         self.assertNotIn(b"CANARY", log)
+
+    def test_a_stream_reaches_a_pipe_exactly_and_a_terminal_only_as_visible_text(self):
+        # Prints a window-title sequence, text with a backslash, and a clear-screen sequence.
+        (self.root / "cases.c").write_text('#include <stdio.h>\nint main(void) { fputs("\\033]0;title\\007plain \\\\ text\\n\\033[2J", stdout); return 0; }\n')
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn("title", checked.stdout)
+        report_id = json.loads(checked.stdout)["id"]
+        arguments = ["--case", "safe", "--name", "stdout"]
+        self.assertEqual(self.stream(report_id, *arguments).stdout, b"\x1b]0;title\x07plain \\ text\n\x1b[2J")
+        controller, terminal = pty.openpty()
+        try:
+            shown = subprocess.run([str(CLI), "--store", str(self.store), "stream", report_id, *arguments], cwd=self.root, stdin=subprocess.DEVNULL, stdout=terminal, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            # Read while this side still holds the terminal open: output
+            # that nobody read is discarded when its last holder closes it.
+            self.assertTrue(select.select([controller], [], [], 10)[0])
+            received = os.read(controller, 4096)
+        finally:
+            os.close(controller)
+            os.close(terminal)
+        self.assertEqual(received.replace(b"\r\n", b"\n"), b"\\x1b]0;title\\x07plain \\\\ text\n\\x1b[2J")
 
 
 if __name__ == "__main__":

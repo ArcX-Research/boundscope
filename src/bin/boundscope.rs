@@ -8,7 +8,7 @@ use boundscope::{
 };
 use clap::{Args as Arguments, Parser, Subcommand};
 use std::{
-    io::Write,
+    io::{IsTerminal, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -101,6 +101,23 @@ impl Source {
 enum Printed {
     Json(serde_json::Value),
     Raw(Vec<u8>),
+}
+
+/// A stream as a terminal may show it. What a program printed can hold
+/// sequences that move the cursor, rewrite lines already shown or set the
+/// window title. Printable ASCII, newlines and tabs are kept; every other
+/// byte is shown as `\xNN`, and a backslash is doubled so that the shown form
+/// is unambiguous.
+fn visible(bytes: &[u8]) -> Vec<u8> {
+    let mut shown = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'\\' => shown.extend(b"\\\\"),
+            b'\n' | b'\t' | 0x20..=0x7e => shown.push(byte),
+            _ => shown.extend(format!("\\x{byte:02x}").bytes()),
+        }
+    }
+    shown
 }
 
 /// The whole of one stream. Without `--profile`, the only profile that
@@ -223,7 +240,9 @@ fn main() {
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
                     writeln!(out, "{text}")
                 }
-                // A stream is evidence: its bytes are printed exactly as captured.
+                // A stream is evidence: a file or a pipe receives its bytes
+                // exactly as captured. A terminal would act on them.
+                Printed::Raw(bytes) if out.is_terminal() => out.write_all(&visible(&bytes)),
                 Printed::Raw(bytes) => out.write_all(&bytes),
             };
             if let Err(error) = written.and_then(|()| out.flush()) {
@@ -237,4 +256,30 @@ fn main() {
         }
     };
     std::process::exit(exit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible;
+
+    #[test]
+    fn a_stream_shown_on_a_terminal_keeps_text_and_shows_every_other_byte() {
+        assert_eq!(
+            visible(b"plain text\n\tindented ~\n"),
+            b"plain text\n\tindented ~\n"
+        );
+        // An escape sequence, a carriage return, a C1 control in UTF-8 and a
+        // right-to-left override reach the terminal as visible text.
+        assert_eq!(
+            visible(b"\x1b]0;title\x07\rA\xc2\x9bB\xe2\x80\xae\x00\x7f"),
+            b"\\x1b]0;title\\x07\\x0dA\\xc2\\x9bB\\xe2\\x80\\xae\\x00\\x7f"
+        );
+        // The shown form cannot be mistaken for bytes that were printed.
+        assert_eq!(visible(b"\\x1b"), b"\\\\x1b");
+        assert!(
+            visible(&(0..=255).collect::<Vec<u8>>())
+                .iter()
+                .all(|byte| { matches!(byte, b'\n' | b'\t' | 0x20..=0x7e) })
+        );
+    }
 }
