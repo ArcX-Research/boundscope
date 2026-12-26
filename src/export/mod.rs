@@ -45,6 +45,8 @@ pub fn verify(store: &Store, id: &str, expected_sha256: Option<&str>) -> Result<
             result["outcome"] = json!(report.outcome);
             result["execution"] = json!(report.execution);
             result["files_checked"] = json!(report.files.len());
+            result["protected_files"] = json!(report.protected_files());
+            result["protected_count"] = json!(report.definition.target.protected.len());
             if let Some(comparison) = report.comparison {
                 result["baseline_checked"] = json!(comparison.baseline_report_id);
             }

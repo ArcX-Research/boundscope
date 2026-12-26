@@ -141,10 +141,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// The compact form returned to agents; `get_report` has the full record.
-    pub fn summary(&self) -> Value {
-        let mut summary = self.evidence.summarize(self);
-        let protection = if self.definition.target.protected.is_empty() {
+    /// A retest can establish unchanged files only against a verified
+    /// baseline. This is a fact about the store at the time of the read.
+    pub(crate) fn protected_files(&self) -> &'static str {
+        if self.definition.target.protected.is_empty() {
             "none_declared"
         } else {
             match &self.comparison {
@@ -152,7 +152,12 @@ impl Report {
                 Some(comparison) if comparison.baseline == Some(Baseline::Verified) => "unchanged",
                 Some(_) => "unverified",
             }
-        };
+        }
+    }
+
+    /// The compact form returned to agents; `get_report` has the full record.
+    pub fn summary(&self) -> Value {
+        let mut summary = self.evidence.summarize(self);
         for (key, value) in [
             ("schema", json!(self.schema)),
             ("id", json!(self.id)),
@@ -163,7 +168,11 @@ impl Report {
             ("outcome", json!(self.outcome)),
             ("execution", json!(self.execution)),
             ("comparison", json!(self.comparison)),
-            ("protected_files", json!(protection)),
+            ("protected_files", json!(self.protected_files())),
+            (
+                "protected_count",
+                json!(self.definition.target.protected.len()),
+            ),
             ("limitations", json!(self.limitations)),
         ] {
             summary.insert(key.into(), value);

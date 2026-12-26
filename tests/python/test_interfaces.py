@@ -171,6 +171,57 @@ class Interfaces(unittest.TestCase):
         version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
         self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
 
+    def test_cli_and_mcp_agree_on_protected_source_status(self):
+        session = self.session()
+        session.initialize()
+
+        ids = iter(range(2, 100))
+
+        def call(name, **arguments):
+            request_id = next(ids)
+            session.send("tools/call", {"name": name, "arguments": arguments}, request_id)
+            result = session.receive(request_id, timeout=60)["result"]
+            self.assertFalse(result.get("isError"), result)
+            return result["structuredContent"]
+
+        def protection(value, status):
+            self.assertEqual(value["protected_count"], 2)
+            self.assertEqual(value["protected_files"], status)
+
+        self.assertEqual(call("list_targets")["targets"][0]["protected_count"], 0)
+        self.document["schema"] = "boundscope.targets.v2"
+        target = self.document["targets"][0]
+        header = "private-harness.h"
+        (self.root / header).write_text("#define VALUE 42\n")
+        target["headers"] = [header]
+        target["protected"] = ["cases.c", header]
+        self.save_config()
+        listed = call("list_targets")["targets"][0]
+        self.assertEqual(listed["protected_count"], 2)
+        self.assertNotIn(header, json.dumps(listed))
+        first = call("run_checks", target="fixture")
+        second = call("retest", report_id=first["id"])
+        for summary, status in [(first, "recorded"), (second, "unchanged")]:
+            protection(summary, status)
+            report_id = summary["id"]
+            checked = self.cli("verify", report_id)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            protection(json.loads(checked.stdout), status)
+            for detail in ["summary", "findings", "full"]:
+                protection(call("get_report", report_id=report_id, detail=detail), status)
+        entries = call("list_reports")["reports"]
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertNotIn("protected_files", entry)
+            self.assertNotIn("protected_count", entry)
+
+        # A new read cannot keep claiming an unchanged harness after the
+        # baseline disappears. Offline verification requires the baseline.
+        (self.store / first["id"]).rename(self.root / "aside")
+        protection(call("get_report", report_id=second["id"]), "unverified")
+        protection(call("get_report", report_id=second["id"], detail="full", case="safe"), "unverified")
+        self.assertEqual(self.cli("verify", second["id"]).returncode, 2)
+
     def test_probe_errors_are_process_facts_and_never_echo_a_tool(self):
         tool = self.root / "compiler"
         tool.write_text("#!/bin/sh\nprintf '\\033]0;CANARY\\007' >&2\nexit 42\n")

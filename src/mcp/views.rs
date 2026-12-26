@@ -245,7 +245,8 @@ pub(super) fn targets(engine: &Engine, offset: usize) -> Result<Value> {
         })).collect();
         json!({"id":target.id,"kind":target.kind,"language":target.language,"standard":target.standard(),
             "profiles":target.profiles,"optional_profiles":target.optional_profiles,
-            "cases":cases,"source_count":target.sources.len(),"limits":target.limits})
+            "cases":cases,"source_count":target.sources.len(),"protected_count":target.protected.len(),
+            "limits":target.limits})
     }).collect();
     let mut list = json!({"targets":targets,"isolation":catalog.isolation});
     page(&mut list, "targets", offset)?;
@@ -297,7 +298,9 @@ impl Inspect {
             Detail::Findings => {
                 let mut value = report.summary();
                 annotate(&mut value);
-                let mut detail = json!({"id":id, "finding_count":value["finding_count"], "findings":value["findings"].take()});
+                let mut detail = json!({"id":id, "finding_count":value["finding_count"],
+                    "protected_files":value["protected_files"], "protected_count":value["protected_count"],
+                    "findings":value["findings"].take()});
                 if let Some(filter) = self.finding_id {
                     let all = detail["findings"].as_array_mut().ok_or(INVALID)?;
                     let Some(index) = all
@@ -321,6 +324,7 @@ impl Inspect {
                 let mut value = json!({"id":id,"schema":report.schema,"target":report.definition.target.id,
                     "trace_id":report.trace_id,"outcome":report.outcome,"execution":report.execution,
                     "definition_sha256":report.definition_sha256,"comparison":report.comparison,
+                    "protected_files":report.protected_files(),"protected_count":report.definition.target.protected.len(),
                     "files":report.files,
                     "evidence":report.evidence,"limitations":report.limitations});
                 annotate(&mut value);
@@ -398,7 +402,8 @@ mod tests {
         let entry = report_entry(
             json!({"id":"f".repeat(32),"trace_id":"f".repeat(32),"target":"a".repeat(64),
             "schema":"boundscope.report.v2","outcome":"no_errors_observed","execution":"complete",
-            "created_unix_ms":u64::MAX,"finding_count":65536}),
+            "created_unix_ms":u64::MAX,"finding_count":65536,
+            "protected_files":"none_declared","protected_count":0}),
         );
         assert!(json!({"reports":vec![entry;100]}).to_string().len() < DETAIL);
     }
@@ -422,10 +427,12 @@ mod tests {
     fn summaries_keep_count_and_incomplete_verdict_even_when_details_are_huge() {
         let findings = vec![json!({"location":{"function":"x".repeat(2048)}}); 64];
         let cases = vec![json!({"id":"y".repeat(64)}); 64];
-        let mut source = json!({"id":"a".repeat(32),"outcome":"findings_observed","execution":"incomplete","profiles":[{"cases":cases}], "comparison":{"detail":{"profiles":[{"cases":cases}]}},"findings":findings});
+        let mut source = json!({"id":"a".repeat(32),"protected_files":"unverified","protected_count":256,"outcome":"findings_observed","execution":"incomplete","profiles":[{"cases":cases}], "comparison":{"detail":{"profiles":[{"cases":cases}]}},"findings":findings});
         let short = compact(source.clone()).unwrap();
         assert_eq!(short["outcome_class"], "findings");
         assert_eq!(short["execution"], "incomplete");
+        assert_eq!(short["protected_files"], "unverified");
+        assert_eq!(short["protected_count"], 256);
         assert_eq!(short["profiles"][0]["cases_omitted"], 64);
         assert_eq!(
             short["comparison"]["detail"]["profiles"][0]["cases_omitted"],
