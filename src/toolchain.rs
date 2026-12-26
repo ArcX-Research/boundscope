@@ -18,6 +18,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -122,10 +123,31 @@ pub fn sha256_of(mut file: File) -> Result<String> {
 }
 
 fn sha256_path(path: &Path) -> Result<String> {
-    File::open(path)
+    // Follow compiler symlinks, but never wait for a FIFO writer if a path
+    // changes between the probe and this open. sha256_of checks the opened file.
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
         .map_err(|e| e.to_string())
         .and_then(sha256_of)
-        .map_err(|e| format!("fingerprinting {}: {e}", path.display()))
+        .map_err(|e| format!("fingerprinting toolchain executable: {e}"))
+}
+
+/// Only the wire form is checked when reading historical evidence. A fresh
+/// probe also checks the type of the file on the current host.
+pub(crate) fn valid_probe_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.to_str().is_some_and(|s| {
+            s.len() <= 1024 && s.bytes().all(|c| c == b' ' || c.is_ascii_graphic())
+        })
+}
+
+pub(crate) fn valid_triple(triple: &str) -> bool {
+    (1..=128).contains(&triple.len())
+        && triple
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
 }
 
 /// The supervised, bounded way this module asks a tool about itself.
@@ -137,7 +159,7 @@ struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    /// Standard output of `program argument`, or `None` when it did not
+    /// Standard output, or only the process facts when the probe did not
     /// succeed. The process facts go to the trace either way.
     fn ask(
         &mut self,
@@ -165,13 +187,16 @@ impl Probe<'_> {
         }
         let stdout = String::from_utf8_lossy(&answer.stdout);
         Ok(if answer.result.succeeded() && !stdout.trim().is_empty() {
-            Ok(stdout.trim().to_string())
+            // Remove only the line terminator. Trimming paths could
+            // silently change which file gets fingerprinted.
+            Ok(stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned())
         } else {
-            Err(format!(
-                "({}): {}",
-                answer.result.termination,
-                String::from_utf8_lossy(&answer.stderr).trim()
-            ))
+            let facts = answer.result;
+            Err(match (facts.exit_code, facts.signal) {
+                (Some(code), _) => format!("({}) exit code {code}", facts.termination),
+                (_, Some(signal)) => format!("({}) signal {signal}", facts.termination),
+                _ => format!("({})", facts.termination),
+            })
         })
     }
 
@@ -188,9 +213,15 @@ impl Probe<'_> {
             .ask(program, argument)?
             .map_err(|failure| format!("compiler did not answer {argument} {failure}"))?;
         let path = PathBuf::from(&answer);
-        if answer.contains('\n') || !path.is_absolute() {
+        if !valid_probe_path(&path)
+            || !match argument {
+                "-print-prog-name=clang" => path.is_file(),
+                "-print-resource-dir" => path.is_dir(),
+                _ => false,
+            }
+        {
             return Err(format!(
-                "compiler did not answer {argument} with an absolute path"
+                "compiler did not answer {argument} with an absolute path of the required type"
             ));
         }
         Ok(path)
@@ -214,14 +245,10 @@ impl Probe<'_> {
         let resolved_path = self.path(registered, "-print-prog-name=clang")?;
         let target = self
             .ask(registered, "-dumpmachine")?
-            .ok()
-            .filter(|triple| {
-                triple.len() <= 128
-                    && triple
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
-            })
-            .ok_or("compiler did not answer -dumpmachine with a target triple")?;
+            .map_err(|failure| format!("compiler did not answer -dumpmachine {failure}"))?;
+        if !valid_triple(&target) {
+            return Err("compiler did not answer -dumpmachine with a target triple".into());
+        }
         let resource_dir = self.path(registered, "-print-resource-dir")?;
         let sha256 = sha256_path(registered)?;
         let resolved_sha256 = if same_file(registered, &resolved_path) {
@@ -404,6 +431,26 @@ mod tests {
             toolchain.verify_unchanged().unwrap_err(),
             "compiler changed during execution; evidence was not published"
         );
+    }
+
+    #[test]
+    fn fingerprinting_a_fifo_never_waits_for_a_writer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let fifo = scratch.path().join("tool");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Keep a regression from blocking the entire test executable.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(sha256_path(&fifo)).unwrap());
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

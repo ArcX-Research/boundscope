@@ -221,12 +221,29 @@ mod erased {
     }
 }
 
+fn diagnostic(message: &str) {
+    let mut err = std::io::stderr().lock();
+    if err.is_terminal() {
+        let _ = err.write_all(&visible(message.as_bytes()));
+    } else {
+        let _ = err.write_all(message.as_bytes());
+    }
+}
+
 fn main() {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|error| {
+        if !error.use_stderr() {
+            error.exit();
+        }
+        diagnostic(&error.to_string());
+        std::process::exit(error.exit_code());
+    });
     let cancel = Arc::new(AtomicBool::new(false));
     let signal = cancel.clone();
     if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
-        eprintln!("boundscope: cannot install cancellation handler: {e}");
+        diagnostic(&format!(
+            "boundscope: cannot install cancellation handler: {e}\n"
+        ));
         std::process::exit(2);
     }
     let exit = match execute(args, &cancel) {
@@ -246,12 +263,14 @@ fn main() {
                 Printed::Raw(bytes) => out.write_all(&bytes),
             };
             if let Err(error) = written.and_then(|()| out.flush()) {
-                eprintln!("boundscope: could not write the result to standard output: {error}");
+                diagnostic(&format!(
+                    "boundscope: could not write the result to standard output: {error}\n"
+                ));
             }
             code
         }
         Err(error) => {
-            eprintln!("boundscope: {error}");
+            diagnostic(&format!("boundscope: {error}\n"));
             2
         }
     };

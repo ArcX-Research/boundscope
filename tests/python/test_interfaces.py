@@ -6,6 +6,7 @@ import pty
 import queue
 import re
 import select
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -124,6 +125,64 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(len(json.loads(self.cli("list-reports").stdout)["reports"]), reports)
         version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
         self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
+
+    def test_probe_errors_are_process_facts_and_never_echo_a_tool(self):
+        tool = self.root / "compiler"
+        tool.write_text("#!/bin/sh\nprintf '\\033]0;CANARY\\007' >&2\nexit 42\n")
+        tool.chmod(0o700)
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        session = self.session()
+        session.initialize()
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
+        result = session.receive(2)["result"]
+        self.assertTrue(result["isError"], result)
+        cli = self.cli("check", "fixture")
+        self.assertEqual(cli.returncode, 2, cli.stderr)
+        for output in (json.dumps(result), cli.stdout + cli.stderr):
+            self.assertNotIn("CANARY", output)
+            self.assertIn("(exited) exit code 42", output)
+
+    def test_compiler_path_answers_must_be_printable_bounded_and_real(self):
+        tool = self.root / "compiler"
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        for probe, path in [
+            ("-print-resource-dir", "/CANARY" + "a" * 1024),
+            ("-print-resource-dir", str(self.root / "CANARY")),
+            ("-print-resource-dir", str(tool)),
+            ("-print-prog-name=clang", str(self.root)),
+            ("-print-prog-name=clang", str(tool) + "\\t"),
+            ("-print-resource-dir", str(self.root) + "\\033]0;CANARY\\007"),
+        ]:
+            with self.subTest(probe=probe, path=path):
+                tool.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "' + probe + '" ]; then printf \'%b\\n\' ' + shlex.quote(path) + "; exit; fi\n"
+                    'case "$1" in\n'
+                    '--version) echo clang;;\n-print-prog-name=clang) echo "$0";;\n'
+                    '-dumpmachine) echo arm64-test;;\n*) exit 1;;\nesac\n'
+                )
+                tool.chmod(0o700)
+                result = self.cli("check", "fixture")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("compiler did not answer " + probe, result.stderr)
+                self.assertNotIn("CANARY", result.stderr + result.stdout)
+        self.assertFalse(list(self.store.glob("*/report.json")))
+
+    def test_errors_shown_on_a_terminal_escape_control_characters(self):
+        controller, terminal = pty.openpty()
+        try:
+            result = subprocess.run([str(CLI), "--config", "missing\x1b[2J", "list-targets"],
+                                    cwd=self.root, stderr=terminal, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(select.select([controller], [], [], 10)[0])
+            received = os.read(controller, 4096)
+            self.assertIn(b"missing\\x1b[2J", received)
+            self.assertNotIn(b"\x1b", received)
+        finally:
+            os.close(controller)
+            os.close(terminal)
 
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
