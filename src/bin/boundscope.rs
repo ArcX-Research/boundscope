@@ -32,6 +32,8 @@ struct Args {
 enum Action {
     /// Review registered programs, inputs and execution limits.
     ListTargets,
+    /// Verify the registered instrumentation with built-in controls only.
+    Doctor,
     /// Compile and run a trusted registered target under its sanitizer profiles.
     Check { target: String },
     /// Analyze a registered target's source without executing it.
@@ -193,6 +195,10 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
             )?;
             return Ok((Printed::Raw(bytes), 0));
         }
+        Action::Doctor => {
+            let view = Engine::new(args.config, args.store)?.capabilities(cancel)?;
+            (json(&view)?, if view.verified() { 0 } else { 2 })
+        }
         Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
         Action::Trace { trace_id } => (
             json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,
@@ -280,11 +286,11 @@ fn main() {
     let cancel = Arc::new(AtomicBool::new(false));
     // Read commands have no active process to cancel. Leave their signal
     // handling alone so even a blocked write can be interrupted.
-    let executing = matches!(
+    let saves_report = matches!(
         args.command,
         Action::Check { .. } | Action::Retest { .. } | Action::Analyze { .. }
     );
-    if executing {
+    if saves_report || matches!(args.command, Action::Doctor) {
         if let Err(e) = boundscope::process::install_supervisor(cancel.clone()) {
             diagnostic(&format!("boundscope: {e}\n"));
             std::process::exit(2);
@@ -311,7 +317,7 @@ fn main() {
                 ));
                 // Checks and retests have a saved verdict. For read-only
                 // commands the write itself is the entire result.
-                if !executing {
+                if !saves_report {
                     std::process::exit(2);
                 }
             }

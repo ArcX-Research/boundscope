@@ -32,6 +32,42 @@ PY
 This refuses to overwrite an existing demo. The configurations use
 `/usr/bin/clang`; change `compiler` if your Clang is elsewhere.
 
+## Check the compiler and sanitizer controls
+
+Before running a project, test the instruments required by its configuration.
+
+```sh
+target/debug/boundscope \
+  --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports \
+  doctor
+```
+
+On a working installation, expect exit **0** and a JSON document with
+`"status": "verified"`. For this example, the `asan-ubsan` row for `c11`
+shows these observations under `controls`.
+
+| Mode | Observed | Verified |
+| --- | --- | --- |
+| `heap-buffer-overflow` | `["heap-buffer-overflow"]` | `true` |
+| `signed-integer-overflow` | `["signed-integer-overflow"]` | `true` |
+| `clean` | `[]` | `true` |
+
+`doctor` runs the configured compiler, the registered symbolizer if used,
+and Boundscope's built-in controls. It never builds or runs a registered
+target. Each profile and language standard runs once. If any target requires
+that combination, the row is required. An unsupported optional profile is
+shown separately. A required profile without verified controls, cancellation,
+or a failed probe gives exit **2**. Required isolation stops the probe before
+execution when no backend is available.
+
+The JSON includes the compiler and resolved driver digests, isolation status
+and optional tool registration. An `identified` symbolizer answered a version
+probe and was fingerprinted. This does not establish symbol quality.
+`not_used_by_controls` tools were never executed. The probe uses temporary
+store space and saves no report or trace. Each project check runs fresh
+controls and records its own evidence.
+
 ## Example: writing past a buffer
 
 [buffer.c](examples/c/buffer.c) allocates four integers but allows index `4`.

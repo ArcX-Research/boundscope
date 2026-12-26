@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+pub mod capabilities;
 pub mod checks;
 mod cleanup;
 pub mod config;

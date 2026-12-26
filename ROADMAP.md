@@ -69,6 +69,9 @@ pending.
 
 ## 5. Broader checks and team use
 
+- [x] Verify the catalog's sanitizer controls with `doctor` before executing a
+  target. Report each profile and language standard, isolation status and
+  tool identification through a shared engine capability view.
 - [ ] Add explicit platform capabilities for leak and thread checking. The
   profiles `tsan`, `msan` and `coverage` are named and cannot run yet: a result
   shows them as unsupported, separately from clean, and a required one makes
