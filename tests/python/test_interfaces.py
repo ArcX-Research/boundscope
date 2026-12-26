@@ -326,6 +326,57 @@ class Interfaces(unittest.TestCase):
         session.send("ping", {}, 5)
         self.assertEqual(session.receive(5)["result"], {})
 
+    def test_request_errors_preserve_readable_ids_and_never_echo_json(self):
+        session = self.session()
+        session.send("initialize", {"protocolVersion": "2025-03-26"}, 1)
+        self.assertEqual(session.receive(1)["result"]["protocolVersion"], "2025-11-25")
+        session.send("notifications/initialized")
+        for request in [{"method": "ping"}, {"jsonrpc": "2.0", "method": False}]:
+            session.raw(json.dumps({**request, "id": "known"}) + "\n")
+            self.assertEqual(session.receive("known")["error"]["code"], -32600)
+        for invalid in [[], None, "CANARY", 123]:
+            session.raw(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": invalid}) + "\n")
+            self.assertEqual(session.receive(2)["error"]["code"], -32602)
+        session.raw('{"jsonrpc":"2.0","CANARY":0,"CANARY":1}\n')
+        self.assertNotIn("CANARY", json.dumps(session.receive(None)))
+
+    def test_stalled_reader_cannot_keep_a_check_running(self):
+        # Do not start the session reader. Keep both pipes open, including
+        # the unread pipe, until the server itself exits.
+        self.document["targets"][0]["cases"] = [{"id": "child", "args": ["child"]}]
+        self.save_config()
+        with subprocess.Popen([str(MCP), "--config", str(self.config), "--store", str(self.store)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            def send(method, params, request_id=None):
+                request = {"jsonrpc": "2.0", "method": method, "params": params}
+                if request_id is not None:
+                    request["id"] = request_id
+                process.stdin.write(json.dumps(request) + "\n")
+                process.stdin.flush()
+
+            try:
+                send("initialize", {"protocolVersion": "2025-11-25"}, 1)
+                self.assertTrue(select.select([process.stdout], [], [], 10)[0])
+                self.assertEqual(json.loads(process.stdout.readline())["id"], 1)
+                send("notifications/initialized", {})
+                send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
+                until = time.monotonic() + 30
+                while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.02)
+                try:
+                    for i in range(3, 65):
+                        send("tools/list", {}, i)
+                except BrokenPipeError:
+                    pass
+                self.assertEqual(process.wait(timeout=5), 2)
+                self.assert_cancelled_report()
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
     def test_trace_progress_correlates_cancelled_work_and_rejects_bad_tokens(self):
         session = self.session()
         session.initialize()

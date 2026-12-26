@@ -7,9 +7,9 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, Write},
+    io::{self, BufRead},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -18,15 +18,8 @@ use std::{
 };
 
 const PROTOCOL: &str = "2025-11-25";
-type Output = Arc<Mutex<io::Stdout>>;
-
-fn send(output: &Output, value: Value) -> Result<()> {
-    let mut out = output.lock().map_err(|_| "protocol output lock failed")?;
-    serde_json::to_writer(&mut *out, &value).map_err(|e| e.to_string())?;
-    out.write_all(b"\n")
-        .and_then(|()| out.flush())
-        .map_err(|e| e.to_string())
-}
+mod transport;
+use transport::{Output, send};
 
 fn success(output: &Output, id: &Value, result: Value) -> Result<()> {
     send(output, json!({"jsonrpc":"2.0", "id":id, "result":result}))
@@ -209,12 +202,16 @@ struct Active {
 pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(16);
     thread::spawn(move || read_frames(sender));
-    let output = Arc::new(Mutex::new(io::stdout()));
+    let (output, writer) = Output::open()?;
     let mut initialized = false;
     let mut negotiated = false;
     let mut active: Option<Active> = None;
     let result = (|| -> Result<()> {
         while !shutdown.load(Ordering::Acquire) {
+            if writer.is_finished() {
+                return Err("MCP output disconnected".into());
+            }
+            output.check()?;
             let completion = active
                 .as_ref()
                 .and_then(|work| match work.result.try_recv() {
@@ -242,8 +239,8 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
             };
             let message: Value = match crate::json::parse(&frame) {
                 Ok(message) => message,
-                Err(e) => {
-                    error(&output, &Value::Null, -32700, &format!("invalid JSON: {e}"))?;
+                Err(_) => {
+                    error(&output, &Value::Null, -32700, "invalid JSON")?;
                     continue;
                 }
             };
@@ -256,9 +253,15 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
                 || message.get("jsonrpc") != Some(&json!("2.0"))
                 || method.is_none()
                 || !valid_id
-                || message.get("params").is_some_and(|p| !p.is_object())
             {
-                error(&output, &Value::Null, -32600, "invalid JSON-RPC request")?;
+                let readable = id.as_ref().filter(|_| valid_id).unwrap_or(&Value::Null);
+                error(&output, readable, -32600, "invalid JSON-RPC request")?;
+                continue;
+            }
+            if message.get("params").is_some_and(|p| !p.is_object()) {
+                if let Some(id) = &id {
+                    error(&output, id, -32602, "params must be an object")?;
+                }
                 continue;
             }
             let method = method.unwrap_or_default();
@@ -290,12 +293,11 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
                     error(&output, &id, -32602, "protocolVersion is required")?;
                     continue;
                 };
-                let selected =
-                    if [PROTOCOL, "2025-06-18", "2025-03-26", "2024-11-05"].contains(&requested) {
-                        requested
-                    } else {
-                        PROTOCOL
-                    };
+                let selected = if [PROTOCOL, "2025-06-18", "2024-11-05"].contains(&requested) {
+                    requested
+                } else {
+                    PROTOCOL
+                };
                 success(
                     &output,
                     &id,
@@ -378,8 +380,7 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
                             let mut started = |trace_id: &str| {
                                 if let Some(token) = &token {
                                     if !worker_cancel.load(Ordering::Acquire) {
-                                        send(
-                                            &worker_output,
+                                        worker_output.announce(
                                             json!({"jsonrpc":"2.0","method":"notifications/progress",
                                             "params":{"progressToken":token,"progress":0,"message":"Memory check started",
                                                 "_meta":{"boundscope/trace_id":trace_id}}}),
@@ -418,5 +419,6 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
             .join()
             .map_err(|_| "execution worker failed during shutdown")?;
     }
-    result
+    result?;
+    output.finish(writer)
 }
