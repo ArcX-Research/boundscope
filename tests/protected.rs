@@ -163,3 +163,65 @@ fn retests_bind_protected_source_and_header_bytes_to_the_definition() {
     );
     assert_eq!(fs::read(&original_path).unwrap(), original);
 }
+
+#[test]
+fn saved_sources_obey_live_limits_even_with_matching_manifest_and_definition() {
+    use boundscope::config::{FILE_BYTES, TOTAL_SOURCE_BYTES};
+
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let source = "int main(void) { return 0; }\n";
+    let f = Fixture::v2(source, vec![case("small")]);
+    let headers: Vec<_> = (0..TOTAL_SOURCE_BYTES / FILE_BYTES)
+        .map(|i| format!("header{i}.h"))
+        .collect();
+    for header in &headers {
+        f.write(header, "");
+    }
+    f.edit_target(|t| {
+        t["headers"] = json!(headers);
+        t["protected"] = json!([headers[0]]);
+    });
+    let report = f.check();
+    assert_eq!(report.outcome, Outcome::NoErrorsObserved);
+    let saved = f.saved(&report.id);
+    // Keep the manifest and the protected digest consistent with the
+    // bytes on disk. Only the source-specific bounds should reject them.
+    let rewrite = |name: &str, length: usize| {
+        let path = format!("project/{name}");
+        let bytes = vec![b' '; length];
+        let hash = digest(&bytes);
+        fs::write(saved.join(&path), bytes).unwrap();
+        rewrite_report(&saved, |doc| {
+            let file = doc["files"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|file| file["path"] == path)
+                .unwrap();
+            file["bytes"] = json!(length);
+            file["sha256"] = json!(hash);
+            if name == headers[0] {
+                doc["definition"]["protected_sha256"] = json!([hash]);
+                doc["definition_sha256"] = json!(definition_digest(&doc["definition"]).unwrap());
+            }
+        });
+    };
+    let refused = || {
+        let error = f.store().load(&report.id).unwrap_err();
+        assert!(error.contains("snapshot limits"), "{error}");
+    };
+    rewrite(&headers[0], FILE_BYTES + 1);
+    refused();
+    let (last, rest) = headers.split_last().unwrap();
+    for header in rest {
+        rewrite(header, FILE_BYTES);
+    }
+    // Each file fits. Counting the unprotected source puts the combined
+    // snapshot one byte over budget, then exactly on the permitted limit.
+    rewrite(last, FILE_BYTES - source.len() + 1);
+    refused();
+    rewrite(last, FILE_BYTES - source.len());
+    f.store().load(&report.id).unwrap();
+}

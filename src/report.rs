@@ -4,7 +4,7 @@
 use crate::{
     Result,
     checks::{ComparisonDetail, Evidence, Plan},
-    config::{Target, relative_path},
+    config::{FILE_BYTES, TOTAL_SOURCE_BYTES, Target, relative_path},
     digest,
     files::{Directory, rename_new},
     isolation::{Isolation, IsolationFacts, Policy},
@@ -774,6 +774,18 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
             > EVIDENCE_BYTES as u64
     {
         return Err("invalid saved evidence manifest".into());
+    }
+    // Project files have tighter limits than streams and other evidence.
+    // Apply the same per-file and aggregate limits as snapshot creation
+    // before reading any file named by the manifest.
+    let mut source_bytes = 0;
+    for file in &report.files {
+        if file.path.starts_with("project") {
+            if file.bytes > FILE_BYTES || file.bytes > TOTAL_SOURCE_BYTES - source_bytes {
+                return Err("saved sources and headers exceed snapshot limits".into());
+            }
+            source_bytes += file.bytes;
+        }
     }
     let mut expected: BTreeSet<PathBuf> = definition
         .target
