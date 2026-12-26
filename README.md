@@ -234,8 +234,10 @@ Pass your configuration with `--config` and choose a report directory with `--st
 Retests allow source edits; changed inputs, build settings or tools require a
 new check.
 
-The schema `boundscope.targets.v2` adds optional settings. This target compiles
-as C17 with two definitions and feeds one case four bytes that are not text:
+The examples use the schema `boundscope.targets.v2`; files written for
+`boundscope.targets.v1` still load and mean what they meant. Schema v2 adds
+optional settings. This target compiles as C17 with two definitions and feeds
+one case four bytes that are not text:
 
 ```json
 {

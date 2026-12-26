@@ -1,5 +1,5 @@
 {
-  "schema": "boundscope.targets.v1",
+  "schema": "boundscope.targets.v2",
   "compiler": "/usr/bin/clang",
   "targets": [
     {
