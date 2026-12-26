@@ -1,14 +1,22 @@
 //! Sanitizer profiles: how code is instrumented, the environment its processes
-//! run in, and the built-in controls that show the instruments were working.
+//! run in, how their reports reach the supervisor, and the built-in controls
+//! that show the instruments were working.
 //!
 //! One row of the profile table ([`spec`]) defines a profile. To add one, fill
 //! in its row, add its control program under `src/controls/`, and list the
 //! report families its runtime prints.
+//!
+//! Every instrumented process runs through [`observe`]. Its sanitizer runtimes
+//! write their reports to a private directory ([`ProfilePlan::log_variables`]);
+//! findings are read from there and from nowhere else. What the program prints
+//! is kept as evidence and never parsed, so printing a report does not make one.
 use crate::{
     Result,
     config::{Catalog, Language, Limits, Target},
-    diagnostics::{self, Family, SourceContext},
+    diagnostics::{self, Family, Finding, SourceContext},
+    files::Directory,
     isolation::Isolation,
+    model::CaseStatus,
     process::{self, Invocation, ProcessResult, Termination},
     report::Staging,
     stream::{StreamName, StreamRecord, StreamRef, StreamSource, Streams},
@@ -18,11 +26,27 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    os::unix::fs::OpenOptionsExt,
+    ffi::OsStr,
+    fs::{DirBuilder, OpenOptions},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
+
+/// The exit code every profile reserves for a process that a sanitizer
+/// stopped. It corroborates a report and is never taken for one.
+pub const SANITIZER_EXIT: i32 = 97;
+/// Report files read for one process and its descendants.
+pub const LOG_FILES: usize = 16;
+/// The least room given to the sanitizer reports of one run, whatever the
+/// target's output limit: a limit sized for a quiet program must not cut a
+/// report short.
+pub const LOG_BYTES: usize = 64 * 1024;
+/// A runtime names its report file `<prefix>.<pid>`.
+const LOG_PREFIX: &str = "san";
+/// Entries examined in a report directory; one that holds more is not trusted
+/// to have been listed in full.
+const LOG_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Profile {
@@ -65,6 +89,8 @@ struct Spec {
     environment: &'static [(&'static str, &'static str)],
     /// Variables that receive the registered llvm-symbolizer path.
     symbolizer_variables: &'static [&'static str],
+    /// Variables that receive each process's private `log_path`.
+    log_variables: &'static [&'static str],
     /// The report families the profile's runtimes print.
     families: &'static [Family],
     control_source: &'static str,
@@ -79,6 +105,7 @@ const fn unimplemented(name: &'static str) -> Spec {
         flags: &[],
         environment: &[],
         symbolizer_variables: &[],
+        log_variables: &[],
         families: &[],
         control_source: "",
         controls: &[],
@@ -98,8 +125,9 @@ const fn spec(profile: Profile) -> Spec {
                 "-fsanitize-address-use-after-return=always",
             ],
             // Common flags are process-global and the UBSan value wins, so
-            // both variables carry the same exit behaviour. The exit code
-            // only corroborates a report; the report text is the evidence.
+            // both variables carry the same exit behaviour and report path.
+            // A value in the environment overrides `__asan_default_options`
+            // and its relatives, so everything relied on is pinned here.
             environment: &[
                 (
                     "ASAN_OPTIONS",
@@ -111,6 +139,7 @@ const fn spec(profile: Profile) -> Spec {
                 ),
             ],
             symbolizer_variables: &["ASAN_SYMBOLIZER_PATH", "UBSAN_SYMBOLIZER_PATH"],
+            log_variables: &["ASAN_OPTIONS", "UBSAN_OPTIONS"],
             families: &[diagnostics::ADDRESS, diagnostics::UNDEFINED],
             control_source: include_str!("controls/asan-ubsan.c"),
             controls: &[
@@ -186,6 +215,11 @@ pub struct ProfilePlan {
     pub compile_args: Vec<String>,
     /// Sanitizer options added to the base environment of every run.
     pub runtime_env: BTreeMap<String, String>,
+    /// Variables of `runtime_env` that also receive `log_path=<directory>/san`,
+    /// with a private directory per process. The directory differs from run
+    /// to run, so the definition names the variables and not the value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_variables: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<Unsupported>,
 }
@@ -233,6 +267,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                     required,
                     compile_args: Vec::new(),
                     runtime_env: BTreeMap::new(),
+                    log_variables: Vec::new(),
                     unsupported: Some(reason),
                 };
             }
@@ -254,6 +289,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                 required,
                 compile_args: compile_arguments(profile, target),
                 runtime_env,
+                log_variables: spec.log_variables.iter().map(|v| v.to_string()).collect(),
                 unsupported: None,
             }
         })
@@ -277,11 +313,53 @@ pub fn tools(target: &Target, catalog: &Catalog) -> Vec<&'static str> {
     }
 }
 
-/// The complete environment of a process run under a profile.
+/// The environment of a process run under a profile, before its report
+/// directory is added.
 pub fn environment(plan: &ProfilePlan) -> BTreeMap<String, String> {
     let mut environment = base_environment();
     environment.extend(plan.runtime_env.clone());
     environment
+}
+
+/// `log_path=<directory>/san` in the quoting of the runtimes' option parser,
+/// which splits values at spaces, commas and colons unless they are quoted.
+fn log_option(directory: &Path) -> Result<String> {
+    let path = directory.join(LOG_PREFIX);
+    // `%` starts a substitution pattern in newer runtimes and is literal in
+    // older ones, so no spelling of it means the same everywhere.
+    let text = path
+        .to_str()
+        .filter(|text| !text.contains('%') && !text.chars().any(char::is_control));
+    let quote = text.and_then(|text| ['\'', '"'].into_iter().find(|quote| !text.contains(*quote)));
+    match (text, quote) {
+        (Some(text), Some(quote)) => Ok(format!("log_path={quote}{text}{quote}")),
+        _ => Err(
+            "the store path cannot be given to a sanitizer runtime as a report path: it must be UTF-8 without '%', without control characters, and without both kinds of quote"
+                .into(),
+        ),
+    }
+}
+
+/// Fails when no report directory below `working` could be named to a
+/// runtime. Checked before anything is built, so that the answer does not
+/// arrive as a failed control.
+pub fn check_report_paths(working: &Path) -> Result<()> {
+    log_option(working).map(drop)
+}
+
+/// The complete environment of one process: the profile's, with the report
+/// path appended last to each of its log variables, where it wins.
+fn run_environment(plan: &ProfilePlan, logs: &Path) -> Result<BTreeMap<String, String>> {
+    let mut environment = environment(plan);
+    let option = log_option(logs)?;
+    for variable in &plan.log_variables {
+        let value = environment.entry(variable.clone()).or_default();
+        if !value.is_empty() {
+            value.push(':');
+        }
+        value.push_str(&option);
+    }
+    Ok(environment)
 }
 
 /// Target-specific compiler arguments: definitions, include directories,
@@ -437,6 +515,271 @@ pub fn compile(
     ))
 }
 
+/// Which process wrote the sanitizer reports of a run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reporter {
+    /// The program itself.
+    Process,
+    /// A process the program started. The program itself reported nothing,
+    /// and may have exited 0.
+    Descendant,
+    ProcessAndDescendant,
+}
+
+/// Why a run that reached its own end is `execution_failed` or
+/// `sanitizer_log_incomplete`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// The program ended with an exit code of its own.
+    NonzeroExit,
+    /// A signal ended the program and no sanitizer reported on it.
+    Signal,
+    /// The exit code reserved for sanitizer reports, and no report arrived.
+    SanitizerExitWithoutReport,
+    /// The report directory held a file that formed no complete finding.
+    UnparsedReport,
+    /// The report directory held an entry that is not named like a report.
+    UnexpectedLogEntry,
+    /// More than [`LOG_FILES`] report files; those of the lowest process IDs
+    /// were read.
+    TooManyReports,
+    /// The reports exceed their byte limit; the rest was not read.
+    ReportTooLarge,
+    /// The report directory, or an entry named like a report, could not be
+    /// read as a regular file.
+    ReportUnreadable,
+}
+
+impl Reason {
+    /// The status this reason explains.
+    pub fn status(self) -> CaseStatus {
+        match self {
+            Self::NonzeroExit
+            | Self::Signal
+            | Self::SanitizerExitWithoutReport
+            | Self::UnparsedReport => CaseStatus::ExecutionFailed,
+            Self::UnexpectedLogEntry
+            | Self::TooManyReports
+            | Self::ReportTooLarge
+            | Self::ReportUnreadable => CaseStatus::SanitizerLogIncomplete,
+        }
+    }
+}
+
+/// What the report directory of one run held.
+#[derive(Default)]
+struct Log {
+    /// The report files that were read, joined in ascending process ID order.
+    bytes: Vec<u8>,
+    truncated: bool,
+    findings: Vec<Finding>,
+    reported_by: Option<Reporter>,
+    /// A report file formed no complete finding.
+    unparsed: bool,
+    problem: Option<Reason>,
+}
+
+/// The process ID in a report file name: `san.<pid>` in canonical decimal.
+fn report_pid(name: &OsStr) -> Option<u32> {
+    let digits = name.to_str()?.strip_prefix(LOG_PREFIX)?.strip_prefix('.')?;
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| pid.to_string() == digits)
+}
+
+/// Read a report directory within its bounds. Everything in it is data from
+/// the processes that ran: nothing here trusts a name, a size or a file type.
+fn read_log(
+    directory: &Directory,
+    pid: Option<u32>,
+    limit: usize,
+    context: &SourceContext<'_>,
+    families: &[Family],
+) -> Log {
+    let mut log = Log::default();
+    let (names, more) = match directory.names(LOG_ENTRIES) {
+        Ok(listing) => listing,
+        Err(_) => {
+            log.problem = Some(Reason::ReportUnreadable);
+            return log;
+        }
+    };
+    let mut pids: Vec<u32> = Vec::new();
+    for name in &names {
+        match report_pid(name) {
+            Some(pid) => pids.push(pid),
+            None => {
+                log.problem.get_or_insert(Reason::UnexpectedLogEntry);
+            }
+        }
+    }
+    pids.sort_unstable();
+    if more || pids.len() > LOG_FILES {
+        log.problem.get_or_insert(Reason::TooManyReports);
+        pids.truncate(LOG_FILES);
+    }
+    let (mut own, mut other) = (false, false);
+    for report in pids {
+        let name = format!("{LOG_PREFIX}.{report}");
+        let room = limit - log.bytes.len();
+        match directory.read_prefix(Path::new(&name), room) {
+            Ok((bytes, more)) => {
+                if more {
+                    log.problem.get_or_insert(Reason::ReportTooLarge);
+                    log.truncated = true;
+                }
+                let found = diagnostics::parse(&String::from_utf8_lossy(&bytes), context, families);
+                if found.is_empty() {
+                    log.unparsed = true;
+                } else if Some(report) == pid {
+                    own = true;
+                } else {
+                    other = true;
+                }
+                log.findings.extend(found);
+                log.bytes.extend(bytes);
+            }
+            Err(_) => {
+                log.problem.get_or_insert(Reason::ReportUnreadable);
+            }
+        }
+    }
+    log.findings.truncate(diagnostics::FINDINGS);
+    log.reported_by = match (own, other) {
+        (true, false) => Some(Reporter::Process),
+        (false, true) => Some(Reporter::Descendant),
+        (true, true) => Some(Reporter::ProcessAndDescendant),
+        (false, false) => None,
+    };
+    log
+}
+
+/// The status of a run. A supervisor intervention decides it; otherwise a
+/// report directory that could not be read in full does; otherwise a complete
+/// finding does; and only a quiet exit with an empty report directory counts
+/// as no error observed.
+fn classify(process: &ProcessResult, log: &Log) -> (CaseStatus, Option<Reason>) {
+    if let Some(forced) = CaseStatus::from_termination(process.termination) {
+        return (forced, None);
+    }
+    let reason = if let Some(problem) = log.problem {
+        problem
+    } else if !log.findings.is_empty() {
+        return (CaseStatus::SanitizerError, None);
+    } else if log.unparsed {
+        Reason::UnparsedReport
+    } else if process.succeeded() {
+        return (CaseStatus::NoErrorObserved, None);
+    } else if process.exit_code == Some(SANITIZER_EXIT) {
+        Reason::SanitizerExitWithoutReport
+    } else if process.signal.is_some() {
+        Reason::Signal
+    } else {
+        Reason::NonzeroExit
+    };
+    (reason.status(), Some(reason))
+}
+
+/// One supervised run of a program built under a profile.
+pub struct Run<'a> {
+    pub plan: &'a ProfilePlan,
+    pub program: &'a Path,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub stdin: Option<&'a Path>,
+    /// Where this process's sanitizers report: a directory that does not
+    /// exist yet, in the run's work area and outside `cwd`. Its parent must
+    /// exist. It is created here, mode 0700, and nothing else may create it.
+    pub logs: &'a Path,
+    pub limits: &'a Limits,
+    pub isolation: &'a Isolation,
+    pub cancel: &'a AtomicBool,
+    /// The files the program was compiled from.
+    pub context: &'a SourceContext<'a>,
+    /// Which streams of the evidence this run's output becomes.
+    pub stream: StreamSource,
+}
+
+/// What one instrumented run showed.
+pub struct Observed {
+    pub process: ProcessResult,
+    pub status: CaseStatus,
+    /// Present exactly when `status` is `execution_failed` or
+    /// `sanitizer_log_incomplete`.
+    pub reason: Option<Reason>,
+    /// Present exactly when there are findings.
+    pub reported_by: Option<Reporter>,
+    pub findings: Vec<Finding>,
+    /// Standard output, standard error and the sanitizer log.
+    pub streams: Streams,
+}
+
+/// Run an instrumented program and read what its sanitizers reported.
+///
+/// The runtimes are told to write reports to `<logs>/san.<pid>` instead of
+/// standard error. Findings come only from those files, read through the
+/// directory's descriptor without following links: at most [`LOG_FILES`]
+/// files and the larger of the target's output limit and [`LOG_BYTES`] in
+/// total. They are kept as the `sanitizer_log` stream.
+///
+/// The program can read the directory's path in its environment. One written
+/// to deceive can write a report there itself, or remove one: that is the
+/// `report_channel_not_isolated` limitation, and only isolation changes it.
+pub fn observe(run: Run<'_>, staging: &mut Staging, trace: &mut Trace) -> Result<Observed> {
+    let profile = run.plan.profile;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(run.logs)
+        .map_err(|e| format!("creating a sanitizer report directory: {e}"))?;
+    // Opened before the program starts, so that replacing the path later
+    // cannot redirect what is read.
+    let logs = Directory::open(run.logs)?;
+    let environment = run_environment(run.plan, run.logs)?;
+    let finished = process::execute(
+        Invocation {
+            program: run.program,
+            args: run.args,
+            cwd: run.cwd,
+            stdin: run.stdin,
+            env: &environment,
+            isolation: run.isolation,
+            timeout_ms: run.limits.test_timeout_ms,
+            output_bytes: run.limits.output_bytes,
+        },
+        run.cancel,
+    );
+    trace.process(&finished.result)?;
+    let log = read_log(
+        &logs,
+        finished.pid,
+        run.limits.output_bytes.max(LOG_BYTES),
+        run.context,
+        profile.families(),
+    );
+    let mut streams = capture_output(staging, profile, &run.stream, &finished)?;
+    streams.sanitizer_log = Some(staging.stream(
+        &StreamRef {
+            profile,
+            source: run.stream,
+            name: StreamName::SanitizerLog,
+        },
+        &log.bytes,
+        log.truncated,
+    )?);
+    let (status, reason) = classify(&finished.result, &log);
+    Ok(Observed {
+        process: finished.result,
+        status,
+        reason,
+        reported_by: log.reported_by,
+        findings: log.findings,
+        streams,
+    })
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStatus {
@@ -480,12 +823,21 @@ pub struct Controls {
 
 impl ControlRun {
     /// Whether the recorded facts support `verified`: the expected kind was
-    /// reported, or the clean run exited 0 without a report.
+    /// reported and the process ended with the reserved exit code, or the
+    /// clean run exited 0 and left nothing in its report directory.
     fn supported(&self) -> bool {
+        let Some(log) = &self.streams.sanitizer_log else {
+            return false;
+        };
+        let reported = log.bytes > 0;
         self.termination == Termination::Exited
             && match &self.expected {
-                Some(kind) => self.observed.contains(kind),
-                None => self.exit_code == Some(0) && self.observed.is_empty(),
+                Some(kind) => {
+                    reported
+                        && self.observed.contains(kind)
+                        && self.exit_code == Some(SANITIZER_EXIT)
+                }
+                None => !reported && self.exit_code == Some(0) && self.observed.is_empty(),
             }
     }
 }
@@ -530,9 +882,10 @@ pub struct ControlRunner<'a> {
 }
 
 /// Build the profile's control with exactly its instrumentation arguments and
-/// run each mode under exactly its runtime environment and isolation. Target
-/// definitions and include paths are deliberately left out, so that a target
-/// macro can neither break nor fake a control.
+/// run each mode under exactly its runtime environment and isolation, through
+/// the same report channel as a case. Target definitions and include paths
+/// are deliberately left out, so that a target macro can neither break nor
+/// fake a control.
 pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Controls> {
     let spec = spec(plan.profile);
     let relative = control_path(plan.profile);
@@ -564,7 +917,6 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
     )?;
     let mut runs = Vec::new();
     if let Some(built) = built {
-        let environment = environment(plan);
         let files = [PathBuf::from(
             relative.file_name().expect("control file name"),
         )];
@@ -575,51 +927,48 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
         for control in spec.controls {
             built.verify()?;
             let args = vec![control.mode.to_string()];
-            let run = process::execute(
-                Invocation {
+            let run = observe(
+                Run {
+                    plan,
                     program: &built.path,
                     args: &args,
                     cwd: &directory,
                     stdin: None,
-                    env: &environment,
+                    logs: &runner
+                        .working
+                        .join("logs")
+                        .join(format!("control-{}", control.mode)),
+                    limits: runner.limits,
                     isolation: runner.isolation,
-                    timeout_ms: runner.limits.test_timeout_ms,
-                    output_bytes: runner.limits.output_bytes,
+                    cancel: runner.cancel,
+                    context: &context,
+                    stream: StreamSource::Control(control.mode.into()),
                 },
-                runner.cancel,
-            );
-            runner.trace.process(&run.result)?;
-            let streams = capture_output(
                 runner.staging,
-                plan.profile,
-                &StreamSource::Control(control.mode.into()),
-                &run,
+                runner.trace,
             )?;
-            let stderr = String::from_utf8_lossy(&run.stderr);
-            let observed: Vec<String> = diagnostics::parse(&stderr, &context, spec.families)
-                .into_iter()
-                .map(|finding| finding.kind)
-                .collect();
-            let run = run.result;
+            // A control is this tool's own program, so more is asked of it
+            // than of a case: the report must be its own, arrive through the
+            // channel, and end the process with the reserved exit code. That
+            // shows the pinned options are in force here.
             let verified = match control.expected {
-                // The report is the evidence; the exit code is not consulted.
                 Some(kind) => {
-                    run.termination == Termination::Exited
-                        && observed.iter().any(|seen| seen == kind)
+                    run.status == CaseStatus::SanitizerError
+                        && run.reported_by == Some(Reporter::Process)
+                        && run.process.exit_code == Some(SANITIZER_EXIT)
+                        && run.findings.iter().any(|finding| finding.kind == kind)
                 }
-                None => {
-                    run.succeeded() && observed.is_empty() && !diagnostics::has_fragment(&stderr)
-                }
+                None => run.status == CaseStatus::NoErrorObserved,
             };
             runs.push(ControlRun {
                 mode: control.mode.into(),
                 expected: control.expected.map(String::from),
-                observed,
-                termination: run.termination,
-                exit_code: run.exit_code,
-                signal: run.signal,
+                observed: run.findings.into_iter().map(|f| f.kind).collect(),
+                termination: run.process.termination,
+                exit_code: run.process.exit_code,
+                signal: run.process.signal,
                 verified,
-                streams,
+                streams: run.streams,
             });
         }
     }
@@ -849,10 +1198,14 @@ mod tests {
 
     #[test]
     fn control_conclusion_needs_a_built_program_and_every_run_verified() {
-        let silent = || Streams {
+        let logged = |log: &[u8]| Streams {
             stdout: StreamRecord::of(b"", false),
             stderr: StreamRecord::of(b"", false),
+            sanitizer_log: Some(StreamRecord::of(log, false)),
+        };
+        let silent = || Streams {
             sanitizer_log: None,
+            ..logged(b"")
         };
         let run = |expected: Option<&str>, verified: bool| ControlRun {
             mode: "m".into(),
@@ -862,7 +1215,7 @@ mod tests {
             exit_code: Some(if expected.is_some() { 97 } else { 0 }),
             signal: None,
             verified,
-            streams: silent(),
+            streams: logged(if expected.is_some() { b"report" } else { b"" }),
         };
         let controls = |runs: Vec<ControlRun>, built: bool| Controls {
             status: ControlStatus::Failed,
@@ -894,7 +1247,21 @@ mod tests {
         nonzero.exit_code = Some(1);
         let mut killed = run(Some("k"), true);
         killed.termination = Termination::TimedOut;
+        // The report must have come through the channel and ended the process
+        // with the reserved exit code; the clean run must leave the channel empty.
+        let mut unlogged = run(Some("k"), true);
+        unlogged.streams = logged(b"");
+        let mut survived = run(Some("k"), true);
+        survived.exit_code = Some(0);
+        let mut whispered = run(None, true);
+        whispered.streams = logged(b"text");
+        let mut unchannelled = run(None, true);
+        unchannelled.streams = silent();
         for runs in [
+            vec![unlogged, run(None, true)],
+            vec![survived, run(None, true)],
+            vec![run(Some("k"), true), whispered],
+            vec![run(Some("k"), true), unchannelled],
             vec![],
             vec![run(Some("k"), true)],
             vec![run(None, true)],
@@ -907,5 +1274,380 @@ mod tests {
         ] {
             assert_eq!(controls(runs, true).conclusion(), ControlStatus::Failed);
         }
+    }
+    #[test]
+    fn every_implemented_profile_pins_its_exit_code_and_report_path_in_the_environment() {
+        for profile in Profile::ALL {
+            let spec = spec(profile);
+            if spec.unsupported.is_some() {
+                assert!(spec.log_variables.is_empty());
+                continue;
+            }
+            // A value in the environment overrides an in-source default, so
+            // everything the classification relies on must be set there, in
+            // every variable that takes the report path.
+            assert!(!spec.log_variables.is_empty(), "{}", spec.name);
+            for variable in spec.log_variables {
+                let options = spec
+                    .environment
+                    .iter()
+                    .find(|(name, _)| name == variable)
+                    .expect("a log variable is a runtime variable")
+                    .1;
+                for option in [
+                    format!("exitcode={SANITIZER_EXIT}"),
+                    "halt_on_error=1".into(),
+                    "abort_on_error=0".into(),
+                ] {
+                    assert!(
+                        options.split(':').any(|set| set == option),
+                        "{variable} lacks {option}"
+                    );
+                }
+                assert!(!options.contains("log_path"), "{variable}");
+            }
+        }
+        let plans = plan(
+            &target("c", serde_json::json!({})),
+            &catalog(serde_json::json!({})),
+        );
+        assert_eq!(plans[0].log_variables, ["ASAN_OPTIONS", "UBSAN_OPTIONS"]);
+        assert_eq!(
+            serde_json::to_value(&plans[0]).unwrap()["log_variables"],
+            serde_json::json!(["ASAN_OPTIONS", "UBSAN_OPTIONS"])
+        );
+
+        // The path is appended last, where it wins, and quoted, because the
+        // runtimes split unquoted values at spaces, commas and colons.
+        let environment = run_environment(&plans[0], Path::new("/store dir:a,b/logs/case-a"));
+        let environment = environment.unwrap();
+        for variable in ["ASAN_OPTIONS", "UBSAN_OPTIONS"] {
+            let value = &environment[variable];
+            assert!(value.starts_with(&plans[0].runtime_env[variable]));
+            assert!(
+                value.ends_with(":log_path='/store dir:a,b/logs/case-a/san'"),
+                "{value}"
+            );
+        }
+        assert_eq!(environment["LC_ALL"], "C");
+        assert_eq!(
+            log_option(Path::new("/o'brien/logs")).unwrap(),
+            "log_path=\"/o'brien/logs/san\""
+        );
+        // A path no runtime option can carry is refused before anything runs.
+        for path in ["/a'b\"c", "/100%/logs", "/line\nbreak", "/tab\tbed"] {
+            assert!(check_report_paths(Path::new(path)).is_err(), "{path:?}");
+        }
+        check_report_paths(Path::new("/plain/store/.work-1")).unwrap();
+    }
+
+    const FREED: &str =
+        include_str!("../tests/fixtures/diagnostics/llvm-23-symbolizer/use-after-free.stderr");
+    const SIGNED: &str =
+        include_str!("../tests/fixtures/diagnostics/llvm-23-symbolizer/signed-overflow.stderr");
+
+    /// A report directory holding `files`, read as process 100 would be.
+    fn log_of(files: &[(&str, &[u8])], limit: usize) -> (Log, tempfile::TempDir) {
+        let scratch = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            std::fs::write(scratch.path().join(name), bytes).unwrap();
+        }
+        (read(scratch.path(), limit), scratch)
+    }
+
+    fn read(directory: &Path, limit: usize) -> Log {
+        let files = [PathBuf::from("faults.c")];
+        read_log(
+            &Directory::open(directory).unwrap(),
+            Some(100),
+            limit,
+            &SourceContext {
+                snapshot: Path::new("/fixture/evidence staging/project"),
+                files: &files,
+            },
+            Profile::AsanUbsan.families(),
+        )
+    }
+
+    fn exited(code: i32) -> ProcessResult {
+        serde_json::from_value(serde_json::json!({
+            "termination": "exited", "exit_code": code, "signal": null, "duration_ms": 1,
+            "captured_bytes": 0, "output_truncated": false
+        }))
+        .unwrap()
+    }
+
+    fn kinds(log: &Log) -> Vec<&str> {
+        log.findings.iter().map(|f| f.kind.as_str()).collect()
+    }
+
+    #[test]
+    fn findings_come_from_report_files_and_say_which_process_wrote_them() {
+        let (empty, _keep) = log_of(&[], 4096);
+        assert!(empty.bytes.is_empty() && empty.findings.is_empty());
+        assert_eq!(
+            (empty.problem, empty.unparsed, empty.reported_by),
+            (None, false, None)
+        );
+        // Without a report, the exit decides; the reserved code alone is no finding.
+        for (code, expected) in [
+            (0, (CaseStatus::NoErrorObserved, None)),
+            (
+                SANITIZER_EXIT,
+                (
+                    CaseStatus::ExecutionFailed,
+                    Some(Reason::SanitizerExitWithoutReport),
+                ),
+            ),
+            (3, (CaseStatus::ExecutionFailed, Some(Reason::NonzeroExit))),
+        ] {
+            assert_eq!(classify(&exited(code), &empty), expected, "exit {code}");
+        }
+        let mut killed = exited(0);
+        (killed.exit_code, killed.signal) = (None, Some(9));
+        assert_eq!(
+            classify(&killed, &empty),
+            (CaseStatus::ExecutionFailed, Some(Reason::Signal))
+        );
+
+        // The program's own report.
+        let (own, _keep) = log_of(&[("san.100", FREED.as_bytes())], 1 << 20);
+        assert_eq!(kinds(&own), ["heap-use-after-free"]);
+        assert_eq!(own.reported_by, Some(Reporter::Process));
+        assert_eq!(own.bytes, FREED.as_bytes());
+        assert!(!own.truncated && !own.unparsed && own.problem.is_none());
+        assert_eq!(
+            classify(&exited(SANITIZER_EXIT), &own),
+            (CaseStatus::SanitizerError, None)
+        );
+        // A report is a finding whatever the exit code says.
+        assert_eq!(
+            classify(&exited(0), &own),
+            (CaseStatus::SanitizerError, None)
+        );
+
+        // A descendant's report, while the program itself exited 0.
+        let (child, _keep) = log_of(&[("san.101", SIGNED.as_bytes())], 1 << 20);
+        assert_eq!(kinds(&child), ["signed-integer-overflow"]);
+        assert_eq!(child.reported_by, Some(Reporter::Descendant));
+        assert_eq!(
+            classify(&exited(0), &child),
+            (CaseStatus::SanitizerError, None)
+        );
+
+        // Several processes: joined in ascending process ID order.
+        let (both, _keep) = log_of(
+            &[
+                ("san.2000", SIGNED.as_bytes()),
+                ("san.100", FREED.as_bytes()),
+                ("san.99", SIGNED.as_bytes()),
+            ],
+            1 << 20,
+        );
+        assert_eq!(
+            kinds(&both),
+            [
+                "signed-integer-overflow",
+                "heap-use-after-free",
+                "signed-integer-overflow"
+            ]
+        );
+        assert_eq!(both.reported_by, Some(Reporter::ProcessAndDescendant));
+        assert_eq!(both.bytes, [SIGNED, FREED, SIGNED].concat().as_bytes());
+
+        // A supervisor intervention decides the status even beside a finding.
+        let mut timed_out = exited(0);
+        timed_out.termination = Termination::TimedOut;
+        assert_eq!(classify(&timed_out, &own), (CaseStatus::TimedOut, None));
+    }
+
+    #[test]
+    fn a_report_file_without_a_complete_finding_is_never_clean() {
+        let cut = &FREED[..FREED.find("SUMMARY:").unwrap()];
+        let failed =
+            include_str!("../tests/fixtures/diagnostics/runtime/flag-parsing-failed.stderr");
+        let warned = include_str!("../tests/fixtures/diagnostics/runtime/allocator-warning.stderr");
+        for text in [
+            cut,
+            failed,
+            warned,
+            "==7==WARNING: Can't read from symbolizer at fd 3\n",
+            "hello\n",
+            "",
+        ] {
+            let (log, _keep) = log_of(&[("san.100", text.as_bytes())], 1 << 20);
+            assert!(log.findings.is_empty() && log.unparsed && log.problem.is_none());
+            assert_eq!(log.bytes, text.as_bytes());
+            for code in [0, 1, SANITIZER_EXIT] {
+                assert_eq!(
+                    classify(&exited(code), &log),
+                    (CaseStatus::ExecutionFailed, Some(Reason::UnparsedReport)),
+                    "exit {code}: {text:?}"
+                );
+            }
+        }
+        // Beside a complete report, the finding stands.
+        let (mixed, _keep) = log_of(
+            &[("san.100", FREED.as_bytes()), ("san.101", b"hello\n")],
+            1 << 20,
+        );
+        assert!(mixed.unparsed);
+        assert_eq!(
+            classify(&exited(0), &mixed),
+            (CaseStatus::SanitizerError, None)
+        );
+    }
+
+    #[test]
+    fn a_report_directory_is_read_within_bounds_and_trusts_nothing_in_it() {
+        let incomplete = |reason| (CaseStatus::SanitizerLogIncomplete, Some(reason));
+        // Names that are not `san.<pid>` in canonical decimal.
+        for name in [
+            "notes.txt",
+            "san",
+            "san.",
+            "san.x",
+            "san.01",
+            "san.1.2",
+            "san.-1",
+            "san.+1",
+            "san. 1",
+            "SAN.1",
+            "san.99999999999",
+            "xsan.1",
+        ] {
+            assert_eq!(report_pid(OsStr::new(name)), None, "{name}");
+            let (log, _keep) = log_of(
+                &[(name, FREED.as_bytes()), ("san.100", SIGNED.as_bytes())],
+                1 << 20,
+            );
+            assert_eq!(log.problem, Some(Reason::UnexpectedLogEntry), "{name}");
+            // What is named like a report is still read, and still a finding.
+            assert_eq!(kinds(&log), ["signed-integer-overflow"], "{name}");
+            assert_eq!(
+                classify(&exited(SANITIZER_EXIT), &log),
+                incomplete(Reason::UnexpectedLogEntry)
+            );
+            // Without a finding, an unread entry still keeps the run from clean.
+            let (alone, _keep) = log_of(&[(name, b"")], 1 << 20);
+            assert_eq!(
+                classify(&exited(0), &alone),
+                incomplete(Reason::UnexpectedLogEntry)
+            );
+        }
+        assert_eq!(report_pid(OsStr::new("san.0")), Some(0));
+        assert_eq!(report_pid(OsStr::new("san.4294967295")), Some(u32::MAX));
+        assert_eq!(report_pid(OsStr::new("san.4294967296")), None);
+
+        // More files than the bound: the lowest process IDs are read.
+        let names: Vec<String> = (0..LOG_FILES + 3)
+            .map(|n| format!("san.{}", 500 - n))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), SIGNED.as_bytes()))
+            .collect();
+        let (many, _keep) = log_of(&files, 1 << 20);
+        assert_eq!(many.problem, Some(Reason::TooManyReports));
+        assert_eq!(many.findings.len(), LOG_FILES);
+        assert_eq!(many.bytes.len(), LOG_FILES * SIGNED.len());
+        assert_eq!(many.reported_by, Some(Reporter::Descendant));
+        assert_eq!(
+            classify(&exited(0), &many),
+            incomplete(Reason::TooManyReports)
+        );
+        // A directory with more entries than are examined at all.
+        let scratch = tempfile::tempdir().unwrap();
+        for n in 0..LOG_ENTRIES + 1 {
+            std::fs::write(scratch.path().join(format!("san.{n}")), b"").unwrap();
+        }
+        assert_eq!(
+            read(scratch.path(), 4096).problem,
+            Some(Reason::TooManyReports)
+        );
+
+        // More bytes than the bound: the rest is not read, and the cut is marked.
+        let limit = FREED.len() + 10;
+        let (large, _keep) = log_of(
+            &[
+                ("san.100", FREED.as_bytes()),
+                ("san.101", SIGNED.as_bytes()),
+            ],
+            limit,
+        );
+        assert_eq!(large.problem, Some(Reason::ReportTooLarge));
+        assert!(large.truncated);
+        assert_eq!(large.bytes.len(), limit);
+        assert_eq!(kinds(&large), ["heap-use-after-free"]);
+        assert_eq!(
+            classify(&exited(SANITIZER_EXIT), &large),
+            incomplete(Reason::ReportTooLarge)
+        );
+        // A report cut before its summary is no finding, and never clean.
+        let before_summary = FREED.find("SUMMARY:").unwrap() + 4;
+        let (cut, _keep) = log_of(&[("san.100", FREED.as_bytes())], before_summary);
+        assert!(cut.findings.is_empty() && cut.truncated);
+        assert_eq!(cut.bytes.len(), before_summary);
+        for code in [0, SANITIZER_EXIT] {
+            assert_eq!(
+                classify(&exited(code), &cut),
+                incomplete(Reason::ReportTooLarge)
+            );
+        }
+        // Exactly at the bound nothing is cut.
+        let (exact, _keep) = log_of(&[("san.100", FREED.as_bytes())], FREED.len());
+        assert_eq!((exact.problem, exact.truncated), (None, false));
+
+        // A link, a directory and a FIFO under a report's name are not read.
+        let scratch = tempfile::tempdir().unwrap();
+        let outside = scratch.path().join("outside");
+        std::fs::write(&outside, FREED).unwrap();
+        let logs = scratch.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::os::unix::fs::symlink(&outside, logs.join("san.100")).unwrap();
+        let linked = read(&logs, 1 << 20);
+        assert!(linked.findings.is_empty() && linked.bytes.is_empty());
+        assert_eq!(linked.problem, Some(Reason::ReportUnreadable));
+        assert_eq!(
+            classify(&exited(0), &linked),
+            incomplete(Reason::ReportUnreadable)
+        );
+        std::fs::remove_file(logs.join("san.100")).unwrap();
+        std::fs::create_dir(logs.join("san.100")).unwrap();
+        assert_eq!(read(&logs, 1 << 20).problem, Some(Reason::ReportUnreadable));
+        // The directory itself replaced by a link is not followed either.
+        let moved = scratch.path().join("moved");
+        std::fs::rename(&logs, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &logs).unwrap();
+        assert!(Directory::open(&logs).is_err());
+
+        // Every reason belongs to exactly one of the two statuses.
+        for (reason, status) in [
+            (Reason::NonzeroExit, CaseStatus::ExecutionFailed),
+            (Reason::Signal, CaseStatus::ExecutionFailed),
+            (
+                Reason::SanitizerExitWithoutReport,
+                CaseStatus::ExecutionFailed,
+            ),
+            (Reason::UnparsedReport, CaseStatus::ExecutionFailed),
+            (
+                Reason::UnexpectedLogEntry,
+                CaseStatus::SanitizerLogIncomplete,
+            ),
+            (Reason::TooManyReports, CaseStatus::SanitizerLogIncomplete),
+            (Reason::ReportTooLarge, CaseStatus::SanitizerLogIncomplete),
+            (Reason::ReportUnreadable, CaseStatus::SanitizerLogIncomplete),
+        ] {
+            assert_eq!(reason.status(), status);
+            assert!(!status.observed());
+        }
+        assert_eq!(
+            serde_json::to_value(Reason::SanitizerExitWithoutReport).unwrap(),
+            "sanitizer_exit_without_report"
+        );
+        assert_eq!(
+            serde_json::to_value(Reporter::ProcessAndDescendant).unwrap(),
+            "process_and_descendant"
+        );
     }
 }

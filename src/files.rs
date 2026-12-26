@@ -2,12 +2,15 @@
 //! metadata check followed by a pathname open: a component can change in between.
 use crate::{Result, config::relative_path};
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString, OsString},
     fs::{File, OpenOptions},
     io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+        },
     },
     path::Path,
 };
@@ -62,6 +65,92 @@ impl Directory {
     pub fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         read_file(self.open_relative(path, false)?, limit)
     }
+
+    /// At most `limit` bytes from the start of a regular file, and whether
+    /// the file holds more. Unlike [`Directory::read`], a larger file is not
+    /// an error: use this for files whose size another process decides.
+    pub fn read_prefix(&self, path: &Path, limit: usize) -> Result<(Vec<u8>, bool)> {
+        let file = self.open_relative(path, false)?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("expected a regular file".into());
+        }
+        let bound = limit.checked_add(1).ok_or("file size bound overflow")?;
+        let mut bytes = Vec::new();
+        file.take(bound as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        let more = bytes.len() > limit;
+        bytes.truncate(limit);
+        Ok((bytes, more))
+    }
+
+    /// The names of at most `limit` entries of this directory, in no
+    /// particular order, and whether it holds more. The directory is read
+    /// through its own descriptor, so replacing the path it was opened by
+    /// cannot redirect the listing.
+    pub fn names(&self, limit: usize) -> Result<(Vec<OsString>, bool)> {
+        // Without a way to reset errno, a failed read would pass for the end.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return Err("listing a directory by descriptor requires macOS or Linux".into());
+        let copy = self.0.try_clone().map_err(|e| e.to_string())?.into_raw_fd();
+        // `copy` is an open directory descriptor owned by nothing else. On
+        // success the stream owns it until closedir; on failure it is still ours.
+        let stream = unsafe { libc::fdopendir(copy) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // fdopendir failed, so `copy` was not taken over; close it here.
+            drop(unsafe { File::from_raw_fd(copy) });
+            return Err(format!("listing directory: {error}"));
+        }
+        // The duplicate shares its position with `self`; start from the top.
+        // `stream` is a live directory stream until the closedir below.
+        unsafe { libc::rewinddir(stream) };
+        let mut names = Vec::new();
+        let mut more = false;
+        let outcome = loop {
+            clear_errno();
+            // `stream` is live. The returned entry is valid until the next
+            // readdir or closedir on it, and is copied before either.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                // Null with errno unchanged is the end; otherwise a failure,
+                // which must not pass for a shorter directory.
+                let error = io::Error::last_os_error();
+                break match error.raw_os_error() {
+                    Some(0) | None => Ok(()),
+                    Some(_) => Err(format!("listing directory: {error}")),
+                };
+            }
+            // d_name is a NUL-terminated array inside the live entry.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if names.len() == limit {
+                more = true;
+                break Ok(());
+            }
+            names.push(OsString::from_vec(name.to_vec()));
+        };
+        // Releases the stream and the duplicate descriptor it owns.
+        unsafe { libc::closedir(stream) };
+        outcome.map(|()| (names, more))
+    }
+}
+
+/// Reset the calling thread's `errno`, so that a null result from `readdir`
+/// can be told apart: end of directory leaves it at zero.
+fn clear_errno() {
+    // Both functions return the address of the calling thread's errno, which
+    // is valid for the life of the thread.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0
+    };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = 0
+    };
 }
 
 pub fn read_file(file: File, limit: usize) -> Result<Vec<u8>> {
@@ -134,6 +223,51 @@ mod tests {
         symlink("../outside/input", root.path().join("moved/link")).unwrap();
         assert!(opened.read(Path::new("link"), 20).is_err());
         assert!(opened.read(Path::new("../outside/input"), 20).is_err());
+    }
+
+    #[test]
+    fn listing_and_prefix_reads_stay_with_the_opened_directory_and_within_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let opened = Directory::open(&logs).unwrap();
+        assert_eq!(opened.names(4).unwrap(), (vec![], false));
+        for name in ["san.1", "san.22", "notes"] {
+            fs::write(logs.join(name), name).unwrap();
+        }
+        let (mut names, more) = opened.names(3).unwrap();
+        names.sort();
+        assert_eq!(names, ["notes", "san.1", "san.22"]);
+        assert!(!more);
+        // A second listing starts from the top again.
+        assert_eq!(opened.names(3).unwrap().0.len(), 3);
+        // More entries than the bound: the bound holds and the excess is reported.
+        let (names, more) = opened.names(2).unwrap();
+        assert_eq!((names.len(), more), (2, true));
+        assert_eq!(opened.names(0).unwrap(), (vec![], true));
+
+        let read = |name: &str, limit| opened.read_prefix(Path::new(name), limit);
+        assert_eq!(read("san.22", 10).unwrap(), (b"san.22".to_vec(), false));
+        assert_eq!(read("san.22", 6).unwrap(), (b"san.22".to_vec(), false));
+        assert_eq!(read("san.22", 3).unwrap(), (b"san".to_vec(), true));
+        assert_eq!(read("san.22", 0).unwrap(), (Vec::new(), true));
+        // A link, a directory and a FIFO are refused, and none of them blocks.
+        symlink("san.1", logs.join("san.3")).unwrap();
+        fs::create_dir(logs.join("san.4")).unwrap();
+        let fifo = CString::new(logs.join("san.5").as_os_str().as_bytes()).unwrap();
+        // `fifo` is a NUL-terminated path inside the test's own directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for name in ["san.3", "san.4", "san.5", "absent", "../logs/san.1"] {
+            assert!(read(name, 10).is_err(), "{name}");
+        }
+
+        // The listing follows the opened directory, not the path it had.
+        fs::rename(&logs, root.path().join("moved")).unwrap();
+        fs::create_dir(&logs).unwrap();
+        fs::write(logs.join("planted"), b"x").unwrap();
+        let (names, more) = opened.names(16).unwrap();
+        assert_eq!((names.len(), more), (6, false));
+        assert!(!names.iter().any(|name| name == "planted"));
     }
 
     #[test]

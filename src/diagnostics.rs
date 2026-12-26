@@ -10,7 +10,9 @@
 //!
 //! The input is bounded: lines are clipped, stacks and findings are capped,
 //! and a finding exists only when BOTH the opening line of a report and its
-//! `SUMMARY:` line are present.
+//! `SUMMARY:` line are present. Text that forms no complete finding yields
+//! nothing here; the caller decides what a report file without a finding
+//! means, and it never means a clean run ([`crate::instrument::observe`]).
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -322,24 +324,6 @@ pub struct SourceContext<'a> {
     pub snapshot: &'a Path,
     /// Declared files, relative to `snapshot`.
     pub files: &'a [PathBuf],
-}
-
-/// Text from a sanitizer runtime. When it did not form a complete finding the
-/// run still was not clean: this covers cut-off reports and the runtime's own
-/// failures, such as `Flag parsing failed`, `is not supported on this
-/// platform`, `DEADLYSIGNAL` and symbolizer warnings.
-pub fn has_fragment(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        line.contains("Sanitizer:") || line.contains(": runtime error:") || runtime_line(line)
-    })
-}
-
-/// `==<pid>==`, the prefix the runtimes put on their own messages.
-fn runtime_line(line: &str) -> bool {
-    line.trim_start().strip_prefix("==").is_some_and(|rest| {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && rest[digits..].starts_with("==")
-    })
 }
 
 /// Whether `text` is spelled like a symbolized C or C++ function name.
@@ -1110,16 +1094,6 @@ mod tests {
         assert!(none(
             "SUMMARY: AddressSanitizer: heap-buffer-overflow a.c:2\n==1==ERROR: AddressSanitizer: heap-buffer-overflow"
         ));
-        for text in [
-            "SUMMARY: AddressSanitizer: heap-buffer-overflow",
-            "a.c:1:2: runtime error: signed integer overflow",
-            "==1==ERROR: AddressSanitizer: heap-buffer-overflow",
-        ] {
-            assert!(has_fragment(text));
-        }
-        assert!(!has_fragment(
-            "ordinary stderr\nwarning: nothing sanitary here\n"
-        ));
         let asan = parse_in(
             "==1==ERROR: AddressSanitizer: heap-buffer-overflow\nSUMMARY: AddressSanitizer: heap-buffer-overflow a.c:2",
             "/s",
@@ -1414,20 +1388,20 @@ mod tests {
     }
 
     #[test]
-    fn runtime_failures_and_warnings_are_never_findings_and_never_clean() {
+    fn runtime_failures_and_warnings_are_never_findings() {
         let read = |name: &str| {
             std::fs::read_to_string(fixture_directory("runtime").join(format!("{name}.stderr")))
                 .unwrap()
         };
         // The runtime refused its options, lacks a feature, or only warned.
+        // Such text in a report file yields no finding here; the caller makes
+        // the run `execution_failed`, never clean.
         for name in [
             "flag-parsing-failed",
             "leaks-unsupported",
             "allocator-warning",
         ] {
-            let text = read(name);
-            assert!(parse_in(&text, "/s", &[]).is_empty(), "{name}");
-            assert!(has_fragment(&text), "{name}");
+            assert!(parse_in(&read(name), "/s", &[]).is_empty(), "{name}");
         }
         for line in [
             "==62196==WARNING: Can't read from symbolizer at fd 3",
@@ -1436,12 +1410,7 @@ mod tests {
             "AddressSanitizer:DEADLYSIGNAL",
             "  ==7==ERROR: something",
         ] {
-            assert!(has_fragment(line), "{line}");
             assert!(parse_in(line, "/s", &[]).is_empty(), "{line}");
-        }
-        // Text that merely resembles the runtime's prefix is not a fragment.
-        for line in ["== results ==", "==abc==", "a == b", "====", "==12= ="] {
-            assert!(!has_fragment(line), "{line}");
         }
         // With symbolization off a report is still complete; frames are unnamed.
         let unsymbolized = parse_in(&read("symbolize-off"), "/fixture/lab/canaries", &[]);
@@ -2130,32 +2099,20 @@ mod tests {
         // A program imitating a summary, with frames, but no error line.
         let imitation = "    #0 0x1 in main a.c:1\nSUMMARY: AddressSanitizer: heap-buffer-overflow a.c:1 in main\n";
         assert!(parse_in(imitation, "/s", &["a.c"]).is_empty());
-        assert!(has_fragment(imitation));
 
         // A real report cut off anywhere before its summary yields nothing.
         let full = fixture!("linux-clang-18/use-after-free");
         let summary_at = full.find("SUMMARY:").unwrap();
-        // The runtime's `==<pid>==` prefix is enough to know it spoke.
-        let marker_end = full.find("==ERROR").unwrap() + 2;
-        for cut in [
-            0,
-            1,
-            marker_end - 1,
-            marker_end,
-            200,
-            summary_at / 2,
-            summary_at,
-            summary_at + 8,
-        ] {
+        for cut in [0, 1, 200, summary_at / 2, summary_at, summary_at + 8] {
             let cut = (0..=cut)
                 .rev()
                 .find(|at| full.is_char_boundary(*at))
                 .unwrap();
             let partial = &full[..cut];
             assert!(
-                parse_in(partial, "/fixture/evidence staging/project", &["faults.c"]).is_empty()
+                parse_in(partial, "/fixture/evidence staging/project", &["faults.c"]).is_empty(),
+                "cut at {cut}"
             );
-            assert_eq!(has_fragment(partial), cut >= marker_end, "cut at {cut}");
         }
 
         // Ten thousand frames: the stack is capped and the rest are skipped.
@@ -2183,13 +2140,12 @@ mod tests {
         assert_eq!(finding.stack[0].function, None);
         assert_eq!(finding.rejected_fields, [Field::Function]);
         assert!(serde_json::to_string(finding).unwrap().len() < 512);
-        // A marker hidden beyond the clip is not parsed, but is still a fragment.
+        // A marker hidden beyond the clip is not parsed.
         let hidden = format!(
             "{}==1==ERROR: AddressSanitizer: x\nSUMMARY: AddressSanitizer: x\n",
             " ".repeat(LINE_BYTES)
         );
         assert!(parse_in(&hidden, "/s", &[]).is_empty());
-        assert!(has_fragment(&hidden));
 
         // Many reports and many related stacks are capped.
         let many = "==1==ERROR: AddressSanitizer: a\nfreed by thread T0 here:\n    #0 0x1 in f a.c:1\n\nSUMMARY: AddressSanitizer: double-free\n".repeat(100);

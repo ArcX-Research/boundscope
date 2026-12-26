@@ -70,6 +70,9 @@ pub struct ProcessResult {
 #[derive(Debug, Clone)]
 pub struct Finished {
     pub result: ProcessResult,
+    /// The process ID the direct child had; absent when none was started.
+    /// It tells the child's own sanitizer report from a descendant's.
+    pub pid: Option<u32>,
     pub stdout: Vec<u8>,
     /// Standard error; for `supervisor_error`, the supervisor's own message.
     pub stderr: Vec<u8>,
@@ -172,6 +175,7 @@ impl Finished {
                 captured_bytes: 0,
                 output_truncated: false,
             },
+            pid: None,
             stdout: Vec::new(),
             stderr: message.into_bytes(),
         }
@@ -332,6 +336,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
             captured_bytes,
             output_truncated: truncated,
         },
+        pid: Some(group.child.id()),
         stdout,
         stderr,
     })

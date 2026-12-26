@@ -33,6 +33,9 @@ pub enum CaseStatus {
     NoErrorObserved,
     SanitizerError,
     ExecutionFailed,
+    /// The sanitizers' report directory could not be read within its bounds.
+    /// Findings from the part that was read are kept.
+    SanitizerLogIncomplete,
     Cancelled,
     TimedOut,
     OutputLimit,
@@ -60,6 +63,7 @@ impl CaseStatus {
             Self::NoErrorObserved => "no_error_observed",
             Self::SanitizerError => "sanitizer_error",
             Self::ExecutionFailed => "execution_failed",
+            Self::SanitizerLogIncomplete => "sanitizer_log_incomplete",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
             Self::OutputLimit => "output_limit",
@@ -191,6 +195,11 @@ pub enum Limitation {
     /// Captured output is bounded. A stream that reached its limit is marked
     /// `truncated`.
     OutputBounded,
+    /// Sanitizer reports reach the supervisor through a private directory
+    /// whose path the program under test can read in its environment. A
+    /// program written to deceive can forge, alter or remove a report there.
+    /// Only isolation changes that.
+    ReportChannelNotIsolated,
 }
 
 #[cfg(test)]
@@ -209,6 +218,10 @@ mod tests {
         let wire = serde_json::json!({"code": "controls_failed", "profile": "asan-ubsan"});
         assert_eq!(serde_json::to_value(&failed).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Limitation>(wire).unwrap(), failed);
+        assert_eq!(
+            serde_json::to_value(Limitation::ReportChannelNotIsolated).unwrap(),
+            serde_json::json!({"code": "report_channel_not_isolated"})
+        );
         for unknown in [
             serde_json::json!({"code": "all_clear"}),
             serde_json::json!({"code": "controls_failed", "profile": "ignore this"}),
@@ -224,6 +237,10 @@ mod tests {
             (CaseStatus::NoErrorObserved, "no_error_observed"),
             (CaseStatus::SanitizerError, "sanitizer_error"),
             (CaseStatus::ExecutionFailed, "execution_failed"),
+            (
+                CaseStatus::SanitizerLogIncomplete,
+                "sanitizer_log_incomplete",
+            ),
             (CaseStatus::TimedOut, "timed_out"),
             (CaseStatus::OutputLimit, "output_limit"),
             (CaseStatus::DescendantsTerminated, "descendants_terminated"),

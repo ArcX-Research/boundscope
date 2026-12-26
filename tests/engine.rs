@@ -493,21 +493,20 @@ fn cancellation_stops_active_processes_and_saves_incomplete_evidence() {
     let signal = cancel.clone();
     let engine = fixture.engine.clone();
     let worker = thread::spawn(move || engine.check("test", &cancel));
-    // Wait for compilation to produce the test executable before cancelling.
+    // Wait until the case is being started before cancelling: its report
+    // directory is created just before its process. Waiting for the built
+    // program alone would race with the end of the build.
     let until = Instant::now() + Duration::from_secs(60);
     loop {
-        let built = fs::read_dir(&fixture.store().root)
+        let started = fs::read_dir(&fixture.store().root)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .any(|entry| entry.path().join("asan-ubsan/program").exists());
-        if built {
+            .any(|entry| entry.path().join("asan-ubsan/logs/case-timeout").exists());
+        if started {
             thread::sleep(Duration::from_millis(100));
             break;
         }
-        assert!(
-            Instant::now() < until,
-            "compiler did not produce the fixture"
-        );
+        assert!(Instant::now() < until, "the case did not start");
         thread::sleep(Duration::from_millis(20));
     }
     let cancelled = Instant::now();

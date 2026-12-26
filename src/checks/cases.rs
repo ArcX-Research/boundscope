@@ -2,7 +2,8 @@
 //!
 //! For each profile of the target: show that the instruments work with the
 //! profile's built-in control, build the target, and run every declared case
-//! on its exact recorded input.
+//! on its exact recorded input. Findings come from the sanitizers' private
+//! report channel ([`instrument::observe`]), never from what a case prints.
 use super::{ComparisonDetail, Context, Prepared, Verdict};
 use crate::{
     Result,
@@ -12,9 +13,10 @@ use crate::{
     files::Directory,
     instrument::{
         self, BuildRecord, Compile, ControlRunner, ControlStatus, Controls, Profile, ProfilePlan,
+        Reason, Reporter, SANITIZER_EXIT,
     },
     model::{CaseStatus, Execution, Limitation, Outcome},
-    process::{self, Invocation, ProcessResult, Termination},
+    process::{ProcessResult, Termination},
     report::{Report, private_dir},
     stream::{StreamRecord, StreamRef, StreamSource, Streams},
     toolchain::base_environment,
@@ -69,10 +71,58 @@ pub enum ProfileStatus {
 pub struct CaseResult {
     pub id: String,
     pub status: CaseStatus,
+    /// Why, when the status is `execution_failed` or `sanitizer_log_incomplete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Reason>,
+    /// Which process wrote the reports, when there are findings. With
+    /// `descendant`, the case's own process reported nothing and may have
+    /// exited 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by: Option<Reporter>,
+    /// From the sanitizers' report files only.
     pub findings: Vec<Finding>,
     pub process: ProcessResult,
-    /// What the case printed, kept as evidence files.
+    /// What the case printed and what its sanitizers reported, kept as
+    /// evidence files.
     pub streams: Streams,
+}
+
+impl CaseResult {
+    /// Whether the recorded facts support the status, the reason and the
+    /// reporter. These relations hold for every run [`instrument::observe`]
+    /// can produce, so a saved report that breaks one was edited.
+    fn consistent(&self) -> bool {
+        let Some(log) = &self.streams.sanitizer_log else {
+            return false;
+        };
+        let quiet = log.bytes == 0 && self.findings.is_empty();
+        let exit = self.process.exit_code;
+        let explained = match (
+            CaseStatus::from_termination(self.process.termination),
+            self.status,
+            self.reason,
+        ) {
+            (Some(forced), status, None) => forced == status,
+            (None, CaseStatus::NoErrorObserved, None) => quiet && self.process.succeeded(),
+            (None, CaseStatus::SanitizerError, None) => !self.findings.is_empty(),
+            (None, status, Some(reason)) if reason.status() == status => match reason {
+                Reason::NonzeroExit => {
+                    quiet && exit.is_some_and(|code| code != 0 && code != SANITIZER_EXIT)
+                }
+                Reason::Signal => quiet && self.process.signal.is_some(),
+                Reason::SanitizerExitWithoutReport => quiet && exit == Some(SANITIZER_EXIT),
+                Reason::UnparsedReport => self.findings.is_empty(),
+                Reason::UnexpectedLogEntry
+                | Reason::TooManyReports
+                | Reason::ReportTooLarge
+                | Reason::ReportUnreadable => true,
+            },
+            _ => false,
+        };
+        explained
+            && self.reported_by.is_some() != self.findings.is_empty()
+            && (self.findings.is_empty() || log.bytes > 0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,20 +247,6 @@ fn declared(target: &Target) -> Vec<PathBuf> {
         .chain(&target.headers)
         .cloned()
         .collect()
-}
-
-/// A supervisor intervention decides the status; otherwise a complete finding
-/// does; otherwise only a quiet, successful run counts as no error observed.
-fn case_status(process: &ProcessResult, findings: &[Finding], stderr: &str) -> CaseStatus {
-    if let Some(forced) = CaseStatus::from_termination(process.termination) {
-        forced
-    } else if !findings.is_empty() {
-        CaseStatus::SanitizerError
-    } else if process.succeeded() && !diagnostics::has_fragment(stderr) {
-        CaseStatus::NoErrorObserved
-    } else {
-        CaseStatus::ExecutionFailed
-    }
 }
 
 impl ProfileRun {
@@ -418,6 +454,11 @@ fn limitations(evidence: &Evidence) -> Vec<Limitation> {
     // No profile of this build reports leaks: asan-ubsan runs with
     // detect_leaks=0, because leak checking is not available on every platform.
     let mut limitations = vec![Limitation::DeclaredInputsOnly, Limitation::LeaksNotChecked];
+    // Every profile that runs anything uses the report channel, and this
+    // build has no isolation backend to keep a program away from it.
+    if evidence.profiles.iter().any(|run| run.controls.is_some()) {
+        limitations.push(Limitation::ReportChannelNotIsolated);
+    }
     if !ran(Profile::Tsan) {
         limitations.push(Limitation::DataRacesNotChecked);
     }
@@ -459,6 +500,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         Some(_) => return Err("baseline holds no fixed-case evidence".into()),
         None => None,
     };
+    instrument::check_report_paths(working)?;
     let snapshot = staging.path().join("project");
     let files = declared(target);
     let mut profiles = Vec::new();
@@ -476,6 +518,10 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         let directory = working.join(planned.profile.name());
         private_dir(&directory.join("home"))?;
         private_dir(&directory.join("tmp"))?;
+        // Report directories live beside the working directories of the
+        // processes, never inside one.
+        let logs = directory.join("logs");
+        private_dir(&logs)?;
         trace.phase(Phase::Controls, None)?;
         let controls = instrument::run_controls(
             planned,
@@ -510,7 +556,6 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         )?;
         let mut cases = Vec::new();
         if let Some(built) = &built {
-            let environment = instrument::environment(planned);
             let source = SourceContext {
                 snapshot: &snapshot,
                 files: &files,
@@ -526,34 +571,31 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                 let case_directory = directory.join(format!("case-{}", case.id));
                 private_dir(&case_directory.join("home"))?;
                 private_dir(&case_directory.join("tmp"))?;
-                let finished = process::execute(
-                    Invocation {
+                let observed = instrument::observe(
+                    instrument::Run {
+                        plan: planned,
                         program: &built.path,
                         args: &case.args,
                         cwd: &case_directory,
                         stdin: Some(&input),
-                        env: &environment,
+                        logs: &logs.join(format!("case-{}", case.id)),
+                        limits: &target.limits,
                         isolation,
-                        timeout_ms: target.limits.test_timeout_ms,
-                        output_bytes: target.limits.output_bytes,
+                        cancel,
+                        context: &source,
+                        stream: StreamSource::Case(case.id.clone()),
                     },
-                    cancel,
-                );
-                trace.process(&finished.result)?;
-                let streams = instrument::capture_output(
                     staging,
-                    planned.profile,
-                    &StreamSource::Case(case.id.clone()),
-                    &finished,
+                    trace,
                 )?;
-                let stderr = String::from_utf8_lossy(&finished.stderr);
-                let findings = diagnostics::parse(&stderr, &source, planned.profile.families());
                 cases.push(CaseResult {
                     id: case.id.clone(),
-                    status: case_status(&finished.result, &findings, &stderr),
-                    findings,
-                    process: finished.result,
-                    streams,
+                    status: observed.status,
+                    reason: observed.reason,
+                    reported_by: observed.reported_by,
+                    findings: observed.findings,
+                    process: observed.process,
+                    streams: observed.streams,
                 });
             }
         }
@@ -698,17 +740,7 @@ impl Evidence {
                 return mismatch("executed cases differ from the definition");
             }
             for case in &run.cases {
-                let forced = CaseStatus::from_termination(case.process.termination);
-                let consistent = match (forced, case.status) {
-                    (Some(forced), status) => forced == status,
-                    (None, CaseStatus::SanitizerError) => !case.findings.is_empty(),
-                    (None, CaseStatus::NoErrorObserved) => {
-                        case.findings.is_empty() && case.process.succeeded()
-                    }
-                    (None, CaseStatus::ExecutionFailed) => case.findings.is_empty(),
-                    (None, _) => false,
-                };
-                if !consistent {
+                if !case.consistent() {
                     return mismatch("a case status is not supported by its process and findings");
                 }
                 if case.findings.len() > diagnostics::FINDINGS {
@@ -800,11 +832,20 @@ impl Evidence {
                 "controls": run.controls.as_ref().map(|controls| controls.status),
                 "build_termination": run.build.as_ref().map(|build| build.process.termination),
                 "build_exit_code": run.build.as_ref().and_then(|build| build.process.exit_code),
-                "cases": run.cases.iter().map(|case| json!({
-                    "id": case.id,
-                    "status": case.status,
-                    "findings": case.findings.iter().map(|f| &f.fingerprint).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
+                "cases": run.cases.iter().map(|case| {
+                    let mut summary = json!({
+                        "id": case.id,
+                        "status": case.status,
+                        "findings": case.findings.iter().map(|f| &f.fingerprint).collect::<Vec<_>>(),
+                    });
+                    if let Some(reason) = case.reason {
+                        summary["reason"] = json!(reason);
+                    }
+                    if let Some(reporter) = case.reported_by {
+                        summary["reported_by"] = json!(reporter);
+                    }
+                    summary
+                }).collect::<Vec<_>>(),
             }));
         }
         let mut summary = Map::new();
@@ -833,11 +874,12 @@ mod tests {
         .unwrap()
     }
 
-    fn silent() -> Streams {
+    /// The streams of a run whose sanitizers wrote `log`.
+    fn logged(log: &[u8]) -> Streams {
         Streams {
             stdout: StreamRecord::of(b"", false),
             stderr: StreamRecord::of(b"", false),
-            sanitizer_log: None,
+            sanitizer_log: Some(StreamRecord::of(log, false)),
         }
     }
 
@@ -853,9 +895,11 @@ mod tests {
         CaseResult {
             id: id.into(),
             status,
+            reason: None,
+            reported_by: (!prints.is_empty()).then_some(Reporter::Process),
             findings: prints.iter().map(|print| finding(print)).collect(),
             process: process("exited", Some(0)),
-            streams: silent(),
+            streams: logged(if prints.is_empty() { b"" } else { b"report" }),
         }
     }
 
@@ -865,6 +909,7 @@ mod tests {
             required,
             compile_args: Vec::new(),
             runtime_env: BTreeMap::new(),
+            log_variables: Vec::new(),
             unsupported: (!supported).then_some(instrument::Unsupported::NotImplemented),
         }
     }
@@ -896,56 +941,160 @@ mod tests {
     }
 
     #[test]
-    fn a_case_is_clean_only_when_it_exits_zero_without_sanitizer_text() {
-        let found = [finding("a")];
-        assert_eq!(
-            case_status(&process("exited", Some(0)), &[], ""),
-            CaseStatus::NoErrorObserved
-        );
-        assert_eq!(
-            case_status(&process("exited", Some(97)), &found, "report"),
-            CaseStatus::SanitizerError
-        );
-        // A complete finding still counts when the process died from a signal.
-        let mut signalled = process("exited", None);
-        signalled.signal = Some(6);
-        assert_eq!(
-            case_status(&signalled, &found, "report"),
-            CaseStatus::SanitizerError
-        );
-        assert_eq!(
-            case_status(&signalled, &[], "report"),
-            CaseStatus::ExecutionFailed
-        );
-        assert_eq!(
-            case_status(&process("exited", Some(3)), &[], ""),
-            CaseStatus::ExecutionFailed
-        );
-        // Runtime failures and cut-off reports are never clean, even with exit 0.
-        for stderr in [
-            "AddressSanitizer: ERROR: Flag parsing failed.",
-            "==7==AddressSanitizer: detect_leaks is not supported on this platform.",
-            "==7==WARNING: Can't read from symbolizer at fd 3",
-            "==7==ERROR: AddressSanitizer: heap-buffer-overflow on address",
-            "a.c:1:2: runtime error: signed integer overflow",
-            "AddressSanitizer:DEADLYSIGNAL",
+    fn saved_case_facts_must_support_their_status() {
+        use CaseStatus::*;
+        let result = |status, reason, exit: Option<i32>, prints: &[&str], log: &[u8]| CaseResult {
+            reason,
+            process: process("exited", exit),
+            streams: logged(log),
+            ..case("a", status, prints)
+        };
+        let found = ["a".repeat(32)];
+        let found = [found[0].as_str()];
+        // What a run can produce.
+        for supported in [
+            result(NoErrorObserved, None, Some(0), &[], b""),
+            result(SanitizerError, None, Some(97), &found, b"report"),
+            // A descendant reported while the case's own process exited 0.
+            CaseResult {
+                reported_by: Some(Reporter::Descendant),
+                ..result(SanitizerError, None, Some(0), &found, b"report")
+            },
+            result(
+                ExecutionFailed,
+                Some(Reason::NonzeroExit),
+                Some(3),
+                &[],
+                b"",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::SanitizerExitWithoutReport),
+                Some(97),
+                &[],
+                b"",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::UnparsedReport),
+                Some(0),
+                &[],
+                b"text",
+            ),
+            result(
+                SanitizerLogIncomplete,
+                Some(Reason::TooManyReports),
+                Some(97),
+                &found,
+                b"report",
+            ),
+            result(
+                SanitizerLogIncomplete,
+                Some(Reason::ReportUnreadable),
+                Some(0),
+                &[],
+                b"",
+            ),
+            // A supervisor intervention decides the status even beside a finding.
+            CaseResult {
+                process: process("timed_out", None),
+                ..result(TimedOut, None, None, &found, b"report")
+            },
         ] {
-            assert_eq!(
-                case_status(&process("exited", Some(0)), &[], stderr),
-                CaseStatus::ExecutionFailed,
-                "{stderr}"
-            );
+            assert!(supported.consistent(), "{supported:#?}");
         }
-        // A supervisor intervention decides the status even beside a finding.
-        for (termination, status) in [
-            ("timed_out", CaseStatus::TimedOut),
-            ("cancelled", CaseStatus::Cancelled),
-            ("output_limit", CaseStatus::OutputLimit),
-            ("descendants_terminated", CaseStatus::DescendantsTerminated),
-            ("output_incomplete", CaseStatus::OutputIncomplete),
-            ("supervisor_error", CaseStatus::SupervisorError),
+        let mut signalled = result(ExecutionFailed, Some(Reason::Signal), None, &[], b"");
+        assert!(!signalled.consistent());
+        signalled.process.signal = Some(9);
+        assert!(signalled.consistent());
+
+        // What only an edit can produce.
+        let mut unlogged = result(NoErrorObserved, None, Some(0), &[], b"");
+        unlogged.streams.sanitizer_log = None;
+        for edited in [
+            unlogged,
+            // Clean, with a report in the channel, a nonzero exit, or findings.
+            result(NoErrorObserved, None, Some(0), &[], b"report"),
+            result(NoErrorObserved, None, Some(97), &[], b""),
+            result(NoErrorObserved, None, Some(0), &found, b"report"),
+            // A finding without a report, or without a reporter.
+            result(SanitizerError, None, Some(97), &found, b""),
+            result(SanitizerError, None, Some(97), &[], b"report"),
+            CaseResult {
+                reported_by: None,
+                ..result(SanitizerError, None, Some(97), &found, b"report")
+            },
+            CaseResult {
+                reported_by: Some(Reporter::Process),
+                ..result(NoErrorObserved, None, Some(0), &[], b"")
+            },
+            // A failure without its reason, with another status's reason, or
+            // with a reason the process facts contradict.
+            result(ExecutionFailed, None, Some(3), &[], b""),
+            result(
+                ExecutionFailed,
+                Some(Reason::TooManyReports),
+                Some(3),
+                &[],
+                b"",
+            ),
+            result(
+                SanitizerLogIncomplete,
+                Some(Reason::NonzeroExit),
+                Some(3),
+                &[],
+                b"",
+            ),
+            result(
+                SanitizerError,
+                Some(Reason::NonzeroExit),
+                Some(3),
+                &found,
+                b"report",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::NonzeroExit),
+                Some(0),
+                &[],
+                b"",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::NonzeroExit),
+                Some(97),
+                &[],
+                b"",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::NonzeroExit),
+                Some(3),
+                &[],
+                b"report",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::SanitizerExitWithoutReport),
+                Some(1),
+                &[],
+                b"",
+            ),
+            result(
+                ExecutionFailed,
+                Some(Reason::UnparsedReport),
+                Some(0),
+                &found,
+                b"report",
+            ),
+            // A status the termination does not force, or does not allow.
+            result(TimedOut, None, Some(0), &[], b""),
+            CaseResult {
+                process: process("timed_out", None),
+                ..result(NoErrorObserved, None, None, &[], b"")
+            },
         ] {
-            assert_eq!(case_status(&process(termination, None), &found, ""), status);
+            assert!(!edited.consistent(), "{edited:#?}");
         }
     }
 
