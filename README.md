@@ -413,8 +413,10 @@ then exits **2** before any build and saves no new report. This guards
 the declared files only. It cannot show that the implementation still
 behaves correctly on other inputs.
 
-A summary says `none_declared` when the list is empty or omitted, and
-`unverified` when a protected retest's baseline is missing or unreadable.
+For v2 reports, summaries and `verify` show `protected_count` and
+`protected_files`. An empty or omitted list gives `none_declared`. If a
+protected retest's baseline is missing or unreadable, the summary says
+`unverified` and `verify` exits **2**.
 
 ## Use with an AI agent
 
@@ -449,10 +451,13 @@ protocol. Use a fresh connection to switch.
 
 | Tool | Result |
 | --- | --- |
-| `list_targets` | Registered names, case IDs, argument counts, input kinds, profiles and limits. Review the configuration locally for arguments, paths and input bytes. |
+| `list_targets` | Registered names, case IDs, argument counts, input kinds, profiles, limits and `protected_count`. Review the configuration locally for arguments, paths and input bytes. |
 | `run_checks`, `retest`, `get_report` | A summary under 8,000 UTF-8 bytes. Only `outcome_class: clean` with `execution: complete` is a quiet observation. Check for `findings` even when execution is incomplete. |
 | `list_reports`, `list_traces` | Up to 100 recent entries, with a separate error for unreadable entries. |
 | `get_trace` | Typed process facts and progress. Pass `next_offset` back as `offset` for later events. The same paging rule applies to `list_targets`. |
+
+Use `get_report` to check protection for a saved run. The shorter MCP
+`list_reports` entries omit those fields.
 
 Summaries show up to ten findings. Follow the `next` tool call when there
 are more. Use `get_report` with `report_id` and `"finding_id":"F1"` to
