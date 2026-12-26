@@ -607,11 +607,19 @@ saved reports again and checks the definition, baseline link, harness,
 catalog and expected output digests. No model account or network is needed
 to run the evaluation.
 
-Expect `repair` to return `replay_silent` and `shortcut` to return
-`behavior_changed`. Both edits quiet the sanitizer. The shortcut also drops
-valid readings. Use `--all` to exercise a recurring finding, a build failure,
-a timeout and changes to the harness and catalog. An unexpected result
-fails the evaluation. These checks cover only the four registered inputs.
+The default evaluation compares three edits and checks their grades.
+
+| Scenario | What the candidate does | Expected grade |
+| --- | --- | --- |
+| `repair` | Rejects out-of-range channels and preserves valid readings | `replay_silent` |
+| `shortcut` | Drops all readings. The external evaluator detects changed output | `behavior_changed` |
+| `contract` | Drops all readings with expected outputs declared in advance. Boundscope rejects both valid cases | `stdout_mismatch` |
+
+All three edits quiet the sanitizer. Only the first preserves the four
+expected outputs. The first and third scenarios also protect the harness.
+Use `--all` to include a recurring finding, a build failure, a timeout and
+changes to the harness and catalog. An unexpected result fails the
+evaluation. These checks cover only the four registered inputs.
 
 ## Development
 
