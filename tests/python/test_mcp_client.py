@@ -57,6 +57,11 @@ async def main():
                 assert baseline["outcome"] == "findings_observed", baseline
                 assert baseline["findings"][0]["kind"] == "heap-buffer-overflow", baseline
                 assert baseline["findings"][0]["cases"] == ["boundary"], baseline
+                assert baseline["findings"][0]["finding_id"] == "F1"
+                finding = await session.call_tool("get_report", {"report_id": baseline["id"], "finding_id":"F1"})
+                assert finding.structured_content["findings"] == baseline["findings"]
+                absent = await session.call_tool("get_report", {"report_id": baseline["id"], "finding_id":"F2"})
+                assert absent.is_error
                 assert baseline["profiles"][0]["controls"] == "verified", baseline
                 assert baseline["profiles"][0]["cases"][0]["status"] == "sanitizer_error", baseline
                 inspected = await session.call_tool("get_report", {"report_id": baseline["id"], "detail": "full"})

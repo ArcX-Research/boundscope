@@ -353,7 +353,9 @@ protocol. Use a fresh connection to switch.
 | `get_trace` | Typed process facts and progress. Pass `next_offset` back as `offset` for later events. The same paging rule applies to `list_targets`. |
 
 Summaries show up to ten findings. Follow the `next` tool call when there
-are more. For v2, ask `get_report` for `"detail":"full"` to inspect case
+are more. Use `get_report` with `report_id` and `"finding_id":"F1"` to
+read just the first finding. These IDs are local to each report. For
+v2, ask `get_report` for `"detail":"full"` to inspect case
 evidence, including controls and stream digests. If the result exceeds the
 32,000-byte limit, add `"case":"boundary"` to select one case and omit the
 manifest. The CLI `report` command can read larger records. Version 1

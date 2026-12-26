@@ -29,6 +29,7 @@ pub(super) struct Inspect {
     report_id: String,
     detail: Option<Detail>,
     case: Option<String>,
+    finding_id: Option<String>,
     offset: Option<usize>,
     stream: Option<Stream>,
 }
@@ -254,13 +255,24 @@ pub(super) fn targets(engine: &Engine, offset: usize) -> Result<Value> {
 impl Inspect {
     pub fn read(self, store: &Store) -> Result<Value> {
         let id = self.report_id;
+        if self.finding_id.is_some()
+            && (self.stream.is_some()
+                || self.offset.is_some()
+                || !matches!(self.detail, None | Some(Detail::Findings)))
+        {
+            return Err(INVALID.into());
+        }
         if let Some(stream) = self.stream {
             if self.detail.is_some() || self.offset.is_some() {
                 return Err(INVALID.into());
             }
             return stream.page(store, &id, self.case);
         }
-        let detail = self.detail.unwrap_or(Detail::Summary);
+        let detail = self.detail.unwrap_or(if self.finding_id.is_some() {
+            Detail::Findings
+        } else {
+            Detail::Summary
+        });
         if (self.offset.is_some() && !matches!(detail, Detail::Findings))
             || (self.case.is_some() && !matches!(detail, Detail::Full))
         {
@@ -286,7 +298,21 @@ impl Inspect {
                 let mut value = report.summary();
                 annotate(&mut value);
                 let mut detail = json!({"id":id, "finding_count":value["finding_count"], "findings":value["findings"].take()});
-                findings_page(&mut detail, self.offset.unwrap_or(0), DETAIL)?;
+                if let Some(filter) = self.finding_id {
+                    let all = detail["findings"].as_array_mut().ok_or(INVALID)?;
+                    let Some(index) = all
+                        .iter()
+                        .position(|finding| finding["finding_id"] == filter)
+                    else {
+                        return Err(INVALID.into());
+                    };
+                    let omitted = all.len() - 1;
+                    let selected = all.swap_remove(index);
+                    detail["findings"] = json!([selected]);
+                    detail["findings_omitted"] = json!(omitted);
+                } else {
+                    findings_page(&mut detail, self.offset.unwrap_or(0), DETAIL)?;
+                }
                 Ok(detail)
             }
             Detail::Full => {
@@ -351,8 +377,7 @@ pub(super) fn report_entry(mut value: Value) -> Value {
         fields.retain(|key, _| {
             matches!(
                 key.as_str(),
-                "id" | "trace_id"
-                    | "target"
+                "id" | "target"
                     | "schema"
                     | "outcome"
                     | "execution"
@@ -368,6 +393,16 @@ pub(super) fn report_entry(mut value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_full_history_of_long_target_names_fits_the_response_budget() {
+        let entry = report_entry(
+            json!({"id":"f".repeat(32),"trace_id":"f".repeat(32),"target":"a".repeat(64),
+            "schema":"boundscope.report.v2","outcome":"no_errors_observed","execution":"complete",
+            "created_unix_ms":u64::MAX,"finding_count":65536}),
+        );
+        assert!(json!({"reports":vec![entry;100]}).to_string().len() < DETAIL);
+    }
+
     #[test]
     fn escape_controls_and_malformed_utf8_without_losing_visible_escapes() {
         assert_eq!(
