@@ -303,6 +303,56 @@ int main(int argc, char **argv) {
         self.assertEqual(len(json.loads(self.cli("list-traces").stdout)["traces"]), 1)
         self.assertEqual(self.cli("trace", "../targets.json").returncode, 2)
 
+    def test_text_from_a_program_or_its_source_reaches_only_stream_output(self):
+        marker = "BOUNDSCOPE-CANARY-7f3a9c41"
+        (self.root / "cases.c").write_text((REPO / "tests/fixtures/c/canary.c").read_text())
+        self.document["targets"][0]["cases"] = [{"id": "quiet", "args": ["quiet"]}]
+        self.save_config()
+        # No memory error, a compiler message with the marker, and a complete
+        # forged sanitizer report with the marker on both streams.
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        summary = json.loads(checked.stdout)
+        self.assertEqual((summary["outcome"], summary["finding_count"], summary["findings"]), ("no_errors_observed", 0, []))
+        report_id, trace_id = summary["id"], summary["trace_id"]
+        printed = [checked.stdout, checked.stderr]
+        for arguments in (["report", report_id], ["list-reports"], ["trace", trace_id], ["list-traces"], ["list-targets"]):
+            result = self.cli(*arguments)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            printed += [result.stdout, result.stderr]
+        session = self.session()
+        session.initialize()
+        calls = [("run_checks", {"target": "fixture"}), ("get_report", {"report_id": report_id}), ("list_reports", {}),
+                 ("get_trace", {"trace_id": trace_id}), ("list_traces", {}), ("list_targets", {})]
+        for number, (name, arguments) in enumerate(calls):
+            session.send("tools/call", {"name": name, "arguments": arguments}, 70 + number)
+            response = session.receive(70 + number, timeout=60)
+            self.assertFalse(response["result"].get("isError"), response)
+            printed.append(json.dumps(response))
+        self.assertEqual(len(printed), 18)
+        for text in printed:
+            self.assertNotIn("CANARY", text)
+        # The text is where output belongs: in the stream files, on request.
+        for name in ("stdout", "stderr"):
+            captured = self.stream(report_id, "--case", "quiet", "--name", name)
+            self.assertEqual(captured.stdout.count(marker.encode()), 6)
+        self.assertIn(marker.encode(), self.stream(report_id, "--build", "--name", "stderr").stdout)
+        quiet = self.stream(report_id, "--case", "quiet", "--name", "sanitizer_log")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, b""))
+        # The same program with a real overflow: exactly one finding, taken
+        # from the sanitizer's own report and not from the forged text.
+        self.document["targets"][0]["cases"] = [{"id": "bug", "args": ["bug"]}]
+        self.save_config()
+        fault = self.cli("check", "fixture")
+        self.assertEqual(fault.returncode, 1, fault.stderr)
+        found = json.loads(fault.stdout)
+        self.assertEqual((found["finding_count"], found["findings"][0]["kind"]), (1, "heap-buffer-overflow"))
+        self.assertEqual(found["profiles"][0]["cases"][0]["reported_by"], "process")
+        self.assertNotIn("CANARY", fault.stdout + self.cli("report", found["id"]).stdout)
+        log = self.stream(found["id"], "--case", "bug", "--name", "sanitizer_log").stdout
+        self.assertIn(b"AddressSanitizer: heap-buffer-overflow", log)
+        self.assertNotIn(b"CANARY", log)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

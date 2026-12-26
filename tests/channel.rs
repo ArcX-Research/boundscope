@@ -9,8 +9,11 @@ use boundscope::{
     model::{CaseStatus, Execution, Limitation, Outcome},
 };
 use common::{Fixture, case, cases, executed, profile, require, sanitizer_log, stderr, stdout};
-use serde_json::json;
-use std::fs;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const CHANNEL: &str = include_str!("fixtures/c/channel.c");
 /// Text only the forged report contains.
@@ -348,4 +351,179 @@ fn a_program_that_writes_into_its_report_directory_is_bounded_and_typed() {
     assert_eq!(report.execution, Execution::Incomplete);
     assert_eq!(profile(&report).profile, Profile::AsanUbsan);
     fixture.store().load(&report.id).unwrap();
+}
+
+const CANARY: &str = include_str!("fixtures/c/canary.c");
+/// A string that the canary fixture puts wherever a program or its source
+/// can put text, and that the configuration never contains.
+const MARKER: &str = "BOUNDSCOPE-CANARY-7f3a9c41";
+
+/// Every file below `root` whose bytes contain the marker, relative to `root`.
+fn files_holding_the_marker(root: &Path) -> Vec<PathBuf> {
+    fn walk(directory: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if fs::read(&path)
+                .unwrap()
+                .windows(MARKER.len())
+                .any(|window| window == MARKER.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found);
+    let mut found: Vec<PathBuf> = found
+        .iter()
+        .map(|path| path.strip_prefix(root).unwrap().to_path_buf())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Every string in a JSON value: keys and values, at any depth.
+fn strings(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::String(text) => found.push(text.clone()),
+        Value::Array(items) => items.iter().for_each(|item| strings(item, found)),
+        Value::Object(members) => {
+            for (key, member) in members {
+                found.push(key.clone());
+                strings(member, found);
+            }
+        }
+        _ => (),
+    }
+}
+
+/// The marker is in no string of the saved report, of the summaries the CLI
+/// and the MCP server print, or of a trace event.
+fn assert_results_are_free_of_the_marker(fixture: &Fixture, report: &boundscope::report::Report) {
+    let saved = fixture.saved(&report.id);
+    let document: Value =
+        serde_json::from_slice(&fs::read(saved.join("report.json")).unwrap()).unwrap();
+    let trace = boundscope::trace::load(fixture.store(), &report.trace_id).unwrap();
+    let listed = fixture.store().list(20).unwrap();
+    let mut found = Vec::new();
+    for value in [
+        document,
+        report.summary(),
+        serde_json::to_value(&trace).unwrap(),
+        serde_json::to_value(&listed).unwrap(),
+        serde_json::to_value(boundscope::trace::list(fixture.store(), 20).unwrap()).unwrap(),
+    ] {
+        strings(&value, &mut found);
+    }
+    assert!(found.len() > 100, "the documents were read");
+    for text in &found {
+        assert!(!text.contains(MARKER), "{text}");
+        assert!(!text.contains("CANARY"), "{text}");
+    }
+}
+
+#[test]
+fn text_from_a_program_or_its_source_reaches_stream_files_and_nothing_else() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    assert_eq!(CANARY.matches(MARKER).count(), 7, "the fixture changed");
+    let fixture = Fixture::v2(CANARY, vec![case("quiet")]);
+    let report = fixture.check();
+    assert!(
+        common::built(&report),
+        "{}",
+        common::build_stderr(&fixture, &report)
+    );
+    // A complete forged report on both streams, and no memory error: clean.
+    assert_eq!(report.outcome, Outcome::NoErrorsObserved);
+    assert_eq!(report.execution, Execution::Complete);
+    let quiet = executed(&report, "quiet");
+    assert_eq!(
+        (quiet.status, quiet.reason),
+        (CaseStatus::NoErrorObserved, None)
+    );
+    assert!(cases(&report).iter().all(|case| case.findings.is_empty()));
+    let summary = report.summary();
+    assert_eq!(summary["finding_count"], 0);
+    assert_eq!(summary["findings"], json!([]));
+
+    assert_results_are_free_of_the_marker(&fixture, &report);
+
+    // In the whole store, the marker is in the snapshot of the source that
+    // contains it and in the streams that captured it. Nowhere else: not in
+    // the report, not in a trace.
+    let streams = Path::new(&report.id).join("streams/asan-ubsan");
+    assert_eq!(
+        files_holding_the_marker(&fixture.store().root),
+        [
+            Path::new(&report.id).join("project/main.c"),
+            streams.join("build.stderr"),
+            streams.join("cases/quiet.stderr"),
+            streams.join("cases/quiet.stdout"),
+        ]
+    );
+    // The compiler message, and the forged report exactly as printed.
+    assert!(common::build_stderr(&fixture, &report).contains(MARKER));
+    let forged = &CANARY[CANARY.find("==1==ERROR").unwrap()..];
+    let first_line = forged.split("\\n").next().unwrap();
+    for printed in [
+        stdout(&fixture, &report, "quiet"),
+        stderr(&fixture, &report, "quiet"),
+    ] {
+        assert_eq!(printed.matches(MARKER).count(), 6);
+        assert!(printed.starts_with(first_line), "{printed}");
+    }
+    assert_eq!(sanitizer_log(&fixture, &report, "quiet"), "");
+    fixture.store().load(&report.id).unwrap();
+}
+
+#[test]
+fn a_real_error_beside_forged_text_is_exactly_one_finding_from_the_channel() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::v2(CANARY, vec![case("bug")]);
+    let report = fixture.check();
+    assert!(
+        common::built(&report),
+        "{}",
+        common::build_stderr(&fixture, &report)
+    );
+    assert_eq!(report.outcome, Outcome::FindingsObserved);
+    let bug = executed(&report, "bug");
+    assert_eq!(bug.status, CaseStatus::SanitizerError);
+    assert_eq!(bug.reported_by, Some(Reporter::Process));
+    assert_eq!(bug.findings.len(), 1, "{:#?}", bug.findings);
+    let finding = &bug.findings[0];
+    assert_eq!(
+        (finding.sanitizer, finding.kind.as_str()),
+        (Sanitizer::Address, "heap-buffer-overflow")
+    );
+    assert!(finding.rejected_fields.is_empty());
+    assert_eq!(
+        finding.location.as_ref().unwrap().function.as_deref(),
+        Some("store")
+    );
+    let summary = report.summary();
+    assert_eq!(summary["finding_count"], 1);
+    assert_eq!(summary["findings"][0]["kind"], "heap-buffer-overflow");
+
+    assert_results_are_free_of_the_marker(&fixture, &report);
+    // The finding came from the report file, which the program did not write.
+    let log = sanitizer_log(&fixture, &report, "bug");
+    assert!(log.contains("ERROR: AddressSanitizer: heap-buffer-overflow"));
+    assert!(!log.contains(MARKER) && !log.contains("heap-use-after-free"));
+    let streams = Path::new(&report.id).join("streams/asan-ubsan");
+    assert_eq!(
+        files_holding_the_marker(&fixture.store().root),
+        [
+            Path::new(&report.id).join("project/main.c"),
+            streams.join("build.stderr"),
+            streams.join("cases/bug.stderr"),
+            streams.join("cases/bug.stdout"),
+        ]
+    );
 }
