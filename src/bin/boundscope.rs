@@ -1,10 +1,12 @@
 use boundscope::{
     Result,
     engine::{self, Engine},
+    instrument::Profile,
     report::Store,
+    stream::{StreamName, StreamRef, StreamSource},
     trace,
 };
-use clap::{Parser, Subcommand};
+use clap::{Args as Arguments, Parser, Subcommand};
 use std::{
     io::Write,
     path::PathBuf,
@@ -45,6 +47,18 @@ enum Action {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Print one captured output stream of a saved report as raw bytes.
+    Stream {
+        report_id: String,
+        #[command(flatten)]
+        source: Source,
+        /// stdout, stderr or sanitizer_log.
+        #[arg(long)]
+        name: StreamName,
+        /// The profile whose run to read; needed when several recorded the stream.
+        #[arg(long)]
+        profile: Option<Profile>,
+    },
     /// Inspect execution phases, including attempts that failed before a report.
     Trace { trace_id: String },
     /// List local execution traces, newest activity first.
@@ -54,11 +68,93 @@ enum Action {
     },
 }
 
+/// The process whose output to print: exactly one of these.
+#[derive(Arguments)]
+#[group(required = true, multiple = false)]
+struct Source {
+    /// A case, by its ID.
+    #[arg(long)]
+    case: Option<String>,
+    /// The build of the target.
+    #[arg(long)]
+    build: bool,
+    /// A run of the profile's control program, by its mode.
+    #[arg(long)]
+    control: Option<String>,
+    /// The build of the profile's control program.
+    #[arg(long)]
+    control_build: bool,
+}
+
+impl Source {
+    fn stream(self) -> StreamSource {
+        match (self.case, self.control, self.control_build) {
+            (Some(case), ..) => StreamSource::Case(case),
+            (None, Some(mode), _) => StreamSource::Control(mode),
+            (None, None, true) => StreamSource::ControlBuild,
+            (None, None, false) => StreamSource::Build,
+        }
+    }
+}
+
+/// What a command prints: a JSON document, or the exact bytes of a stream.
+enum Printed {
+    Json(serde_json::Value),
+    Raw(Vec<u8>),
+}
+
+/// The whole of one stream. Without `--profile`, the only profile that
+/// recorded it.
+fn stream(
+    store: &Store,
+    report_id: &str,
+    source: StreamSource,
+    name: StreamName,
+    profile: Option<Profile>,
+) -> Result<Vec<u8>> {
+    let report = store.load(report_id)?;
+    let recorded: Vec<StreamRef> = report
+        .evidence
+        .streams()
+        .into_iter()
+        .map(|(reference, _)| reference)
+        .filter(|reference| {
+            reference.source == source
+                && reference.name == name
+                && profile.is_none_or(|profile| reference.profile == profile)
+        })
+        .collect();
+    match recorded.as_slice() {
+        [reference] => Ok(store
+            .read_stream(report_id, reference, 0, usize::MAX)?
+            .bytes),
+        [] => Err(format!("report {report_id}: no such stream was recorded")),
+        _ => Err(format!(
+            "report {report_id}: several profiles recorded this stream; choose one with --profile"
+        )),
+    }
+}
+
 /// Run one command. Commands that only read open an existing store and never
 /// create one; commands that execute create it.
-fn execute(args: Args, cancel: &AtomicBool) -> Result<(serde_json::Value, i32)> {
+fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
     let json = |value: &dyn erased::Json| value.to_json();
-    Ok(match args.command {
+    let (value, code) = match args.command {
+        Action::Stream {
+            report_id,
+            source,
+            name,
+            profile,
+        } => {
+            let bytes = stream(
+                &Store::open(&args.store)?,
+                &report_id,
+                source.stream(),
+                name,
+                profile,
+            )?;
+            return Ok((Printed::Raw(bytes), 0));
+        }
         Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
         Action::Trace { trace_id } => (
             json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,
@@ -91,7 +187,8 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(serde_json::Value, i32)> 
             let report = Engine::new(args.config, args.store)?.retest(&report_id, cancel)?;
             (report.summary(), report.outcome.exit_code())
         }
-    })
+    };
+    Ok((Printed::Json(value), code))
 }
 
 mod erased {
@@ -116,12 +213,20 @@ fn main() {
         std::process::exit(2);
     }
     let exit = match execute(args, &cancel) {
-        Ok((value, code)) => {
+        Ok((printed, code)) => {
             // The result of the work is already decided and saved. A reader
             // that went away must not turn it into a crash or another code.
-            let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
             let mut out = std::io::stdout().lock();
-            if let Err(error) = writeln!(out, "{text}").and_then(|()| out.flush()) {
+            let written = match printed {
+                Printed::Json(value) => {
+                    let text =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                    writeln!(out, "{text}")
+                }
+                // A stream is evidence: its bytes are printed exactly as captured.
+                Printed::Raw(bytes) => out.write_all(&bytes),
+            };
+            if let Err(error) = written.and_then(|()| out.flush()) {
                 eprintln!("boundscope: could not write the result to standard output: {error}");
             }
             code

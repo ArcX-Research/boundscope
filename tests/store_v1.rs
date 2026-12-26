@@ -5,7 +5,9 @@ mod common;
 
 use boundscope::{
     engine::Engine,
+    instrument::Profile,
     report::{Saved, Store},
+    stream::{StreamName, StreamRef, StreamSource},
     trace,
 };
 use common::{Fixture, require};
@@ -75,6 +77,15 @@ fn v1_reports_verify_and_their_summaries_render() {
     // The current-format reader says which format it needs instead of guessing.
     let error = store.load(CHECK).unwrap_err();
     assert!(error.contains("boundscope.report.v1"), "{error}");
+    // v1 reports keep their output inline; they have no streams to page.
+    let stream = StreamRef {
+        profile: Profile::AsanUbsan,
+        source: StreamSource::Case("boundary".into()),
+        name: StreamName::Stderr,
+    };
+    let error = store.read_stream(CHECK, &stream, 0, 64).unwrap_err();
+    assert!(error.contains("boundscope.report.v1"), "{error}");
+    assert!(check.cases[1].process.stderr.contains("AddressSanitizer"));
 }
 
 #[test]

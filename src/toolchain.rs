@@ -36,6 +36,8 @@ pub const KNOWN_TOOLS: [&str; 5] = [
 pub const TOOL_BYTES: u64 = 512 * 1024 * 1024;
 const PROBE_TIMEOUT_MS: u64 = 5000;
 const PROBE_OUTPUT_BYTES: usize = 16_384;
+/// Longest version text that is recorded.
+pub const VERSION_BYTES: usize = 512;
 const CHANGED: &str = "changed during execution; evidence was not published";
 
 /// A registered helper tool, such as `llvm-symbolizer`.
@@ -44,6 +46,7 @@ const CHANGED: &str = "changed during execution; evidence was not published";
 pub struct Tool {
     pub path: PathBuf,
     pub sha256: String,
+    /// What `--version` printed, as one bounded line of printable ASCII.
     pub version: String,
 }
 
@@ -55,7 +58,7 @@ pub struct Compiler {
     pub path: PathBuf,
     /// SHA-256 of the registered file, which may be a shim or a wrapper.
     pub sha256: String,
-    /// Output of `--version`.
+    /// What `--version` printed, as one bounded line of printable ASCII.
     pub version: String,
     /// The driver the registered path runs, from `-print-prog-name=clang`.
     pub resolved_path: PathBuf,
@@ -152,16 +155,24 @@ impl Probe<'_> {
             },
             self.cancel,
         )?;
-        self.trace.process(&answer)?;
-        Ok(if answer.succeeded() && !answer.stdout.trim().is_empty() {
-            Ok(answer.stdout.trim().to_string())
+        self.trace.process(&answer.result)?;
+        let stdout = String::from_utf8_lossy(&answer.stdout);
+        Ok(if answer.result.succeeded() && !stdout.trim().is_empty() {
+            Ok(stdout.trim().to_string())
         } else {
             Err(format!(
                 "({}): {}",
-                answer.termination,
-                answer.stderr.trim()
+                answer.result.termination,
+                String::from_utf8_lossy(&answer.stderr).trim()
             ))
         })
+    }
+
+    /// What a tool says about its version, in the form that is recorded.
+    fn version(&mut self, program: &Path) -> Result<std::result::Result<String, String>> {
+        Ok(self
+            .ask(program, "--version")?
+            .map(|answer| printable(&answer)))
     }
 
     /// An answer that must be one line naming an absolute path.
@@ -179,7 +190,7 @@ impl Probe<'_> {
     }
 
     fn compiler(&mut self, registered: &Path) -> Result<Compiler> {
-        let version = match self.ask(registered, "--version")? {
+        let version = match self.version(registered)? {
             Ok(version) if version.to_ascii_lowercase().contains("clang") => version,
             Ok(_) => {
                 return Err(
@@ -197,7 +208,12 @@ impl Probe<'_> {
         let target = self
             .ask(registered, "-dumpmachine")?
             .ok()
-            .filter(|triple| !triple.contains(char::is_whitespace) && triple.len() <= 128)
+            .filter(|triple| {
+                triple.len() <= 128
+                    && triple
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
+            })
             .ok_or("compiler did not answer -dumpmachine with a target triple")?;
         let resource_dir = self.path(registered, "-print-resource-dir")?;
         let sha256 = sha256_path(registered)?;
@@ -218,7 +234,7 @@ impl Probe<'_> {
     }
 
     fn tool(&mut self, name: &str, path: &Path) -> Result<Tool> {
-        let version = self.ask(path, "--version")?.map_err(|failure| {
+        let version = self.version(path)?.map_err(|failure| {
             format!("registered tool {name} did not report a version {failure}")
         })?;
         Ok(Tool {
@@ -227,6 +243,34 @@ impl Probe<'_> {
             version,
         })
     }
+}
+
+/// A tool's answer as one bounded line of printable ASCII: lines joined with
+/// `; `, any other byte shown as `?`. Version text is written by a local
+/// tool, and it is stored in reports that other programs and AI agents read.
+fn printable(answer: &str) -> String {
+    let mut text = String::new();
+    for line in answer
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if !text.is_empty() {
+            text.push_str("; ");
+        }
+        text.extend(line.chars().map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        }));
+        if text.len() >= VERSION_BYTES {
+            text.truncate(VERSION_BYTES);
+            break;
+        }
+    }
+    text
 }
 
 /// Whether two paths name one file once links are followed.
@@ -294,6 +338,25 @@ impl Toolchain {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn version_text_is_one_bounded_printable_line() {
+        assert_eq!(
+            printable(
+                "Apple clang version 21.0.0 (clang-2100.0.123.102)\nTarget: arm64-apple-darwin25.5.0\n\n  Thread model: posix\n"
+            ),
+            "Apple clang version 21.0.0 (clang-2100.0.123.102); Target: arm64-apple-darwin25.5.0; Thread model: posix"
+        );
+        // Control characters, escapes and non-ASCII text never reach a report.
+        assert_eq!(
+            printable("clang \u{1b}[2J\u{7}v\u{202e}1\ttab\r\nnext\u{0}"),
+            "clang ?[2J?v?1?tab; next?"
+        );
+        let long = printable(&"clang version 1\n".repeat(200));
+        assert_eq!(long.len(), VERSION_BYTES);
+        assert!(long.bytes().all(|c| c == b' ' || c.is_ascii_graphic()));
+        assert_eq!(printable("\n \n"), "");
+    }
 
     #[test]
     fn fingerprints_are_bounded_to_regular_files_and_detect_replacement() {

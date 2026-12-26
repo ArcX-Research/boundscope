@@ -584,9 +584,9 @@ mod tests {
         trace.phase(Phase::Controls, None).unwrap();
         trace.phase(Phase::Case, Some(3)).unwrap();
         trace
-            .process(&ProcessResult::supervisor_error(
-                "secret /private/path".into(),
-            ))
+            .process(
+                &crate::process::Finished::supervisor_error("secret /private/path".into()).result,
+            )
             .unwrap();
         trace.profile(None);
         trace.phase(Phase::Verification, None).unwrap();

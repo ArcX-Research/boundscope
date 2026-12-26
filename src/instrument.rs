@@ -11,6 +11,7 @@ use crate::{
     isolation::Isolation,
     process::{self, Invocation, ProcessResult, Termination},
     report::Staging,
+    stream::{StreamName, StreamRecord, StreamRef, StreamSource, Streams},
     toolchain::{base_environment, sha256_of},
     trace::Trace,
 };
@@ -35,6 +36,14 @@ pub enum Profile {
     Coverage,
 }
 
+/// Why a build of this tool cannot run a profile. A code, not a sentence.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsupported {
+    /// The profile is declared, and this build does not implement it.
+    NotImplemented,
+}
+
 /// One deliberate run of a control program.
 pub struct ControlSpec {
     /// The single argument passed to the control program.
@@ -47,7 +56,7 @@ pub struct ControlSpec {
 struct Spec {
     name: &'static str,
     /// Why this build cannot run the profile, when it cannot.
-    unsupported: Option<&'static str>,
+    unsupported: Option<Unsupported>,
     /// The value of `-fsanitize=` for C and for C++.
     sanitize: [&'static str; 2],
     /// Further flags that configure the instrument.
@@ -62,12 +71,10 @@ struct Spec {
     controls: &'static [ControlSpec],
 }
 
-const NOT_IMPLEMENTED: &str = "not implemented in this build";
-
 const fn unimplemented(name: &'static str) -> Spec {
     Spec {
         name,
-        unsupported: Some(NOT_IMPLEMENTED),
+        unsupported: Some(Unsupported::NotImplemented),
         sanitize: ["", ""],
         flags: &[],
         environment: &[],
@@ -140,13 +147,24 @@ impl Profile {
     }
 
     /// Why this build cannot run the profile, if it cannot.
-    pub fn unsupported(self) -> Option<&'static str> {
+    pub fn unsupported(self) -> Option<Unsupported> {
         spec(self).unsupported
     }
 
     /// The report families to look for in the output of this profile's runs.
     pub fn families(self) -> &'static [Family] {
         spec(self).families
+    }
+}
+
+impl std::str::FromStr for Profile {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.name() == name)
+            .ok_or_else(|| format!("unknown profile: {name}"))
     }
 }
 
@@ -169,7 +187,7 @@ pub struct ProfilePlan {
     /// Sanitizer options added to the base environment of every run.
     pub runtime_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsupported: Option<String>,
+    pub unsupported: Option<Unsupported>,
 }
 
 fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
@@ -215,7 +233,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                     required,
                     compile_args: Vec::new(),
                     runtime_env: BTreeMap::new(),
-                    unsupported: Some(reason.into()),
+                    unsupported: Some(reason),
                 };
             }
             let mut runtime_env: BTreeMap<String, String> = spec
@@ -294,6 +312,8 @@ pub fn target_arguments(target: &Target, snapshot: &Path, program: &Path) -> Vec
 pub struct BuildRecord {
     pub arguments: Vec<String>,
     pub process: ProcessResult,
+    /// What the compiler printed, kept as evidence files.
+    pub streams: Streams,
     /// SHA-256 of the program the build produced. An observation of this
     /// run: linked programs are not bit-reproducible, so it is never compared
     /// across runs.
@@ -349,6 +369,35 @@ pub struct Compile<'a> {
     pub limits: &'a Limits,
     pub isolation: &'a Isolation,
     pub cancel: &'a AtomicBool,
+    /// Where the compiler's output is kept.
+    pub staging: &'a mut Staging,
+    pub profile: Profile,
+    /// Which build this is: the target's or the control's.
+    pub source: StreamSource,
+}
+
+/// Save what one process printed as evidence files and return their records.
+/// Both streams are marked truncated when the capture reached its limit,
+/// because the limit applies to them together.
+pub fn capture_output(
+    staging: &mut Staging,
+    profile: Profile,
+    source: &StreamSource,
+    finished: &process::Finished,
+) -> Result<Streams> {
+    let mut save = |name: StreamName, bytes: &[u8]| -> Result<StreamRecord> {
+        let reference = StreamRef {
+            profile,
+            source: source.clone(),
+            name,
+        };
+        staging.stream(&reference, bytes, finished.result.output_truncated)
+    };
+    Ok(Streams {
+        stdout: save(StreamName::Stdout, &finished.stdout)?,
+        stderr: save(StreamName::Stderr, &finished.stderr)?,
+        sanitizer_log: None,
+    })
 }
 
 /// Run the compiler and pin the program it produced. The program is `None`
@@ -357,7 +406,7 @@ pub fn compile(
     request: Compile<'_>,
     trace: &mut Trace,
 ) -> Result<(BuildRecord, Option<BuiltProgram>)> {
-    let process = process::execute(
+    let finished = process::execute(
         Invocation {
             program: request.compiler,
             args: &request.arguments,
@@ -370,15 +419,18 @@ pub fn compile(
         },
         request.cancel,
     );
-    trace.process(&process)?;
-    let program = process
+    trace.process(&finished.result)?;
+    let streams = capture_output(request.staging, request.profile, &request.source, &finished)?;
+    let program = finished
+        .result
         .succeeded()
         .then(|| BuiltProgram::record(request.program).ok())
         .flatten();
     Ok((
         BuildRecord {
             arguments: request.arguments,
-            process,
+            process: finished.result,
+            streams,
             program_sha256: program.as_ref().map(|program| program.sha256.clone()),
         },
         program,
@@ -408,6 +460,8 @@ pub struct ControlRun {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub verified: bool,
+    /// What the control printed, kept as evidence files.
+    pub streams: Streams,
 }
 
 /// Evidence that a profile's instruments detected known faults, and stayed
@@ -502,6 +556,9 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
             limits: runner.limits,
             isolation: runner.isolation,
             cancel: runner.cancel,
+            staging: &mut *runner.staging,
+            profile: plan.profile,
+            source: StreamSource::ControlBuild,
         },
         runner.trace,
     )?;
@@ -531,11 +588,19 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                 },
                 runner.cancel,
             );
-            runner.trace.process(&run)?;
-            let observed: Vec<String> = diagnostics::parse(&run.stderr, &context, spec.families)
+            runner.trace.process(&run.result)?;
+            let streams = capture_output(
+                runner.staging,
+                plan.profile,
+                &StreamSource::Control(control.mode.into()),
+                &run,
+            )?;
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let observed: Vec<String> = diagnostics::parse(&stderr, &context, spec.families)
                 .into_iter()
                 .map(|finding| finding.kind)
                 .collect();
+            let run = run.result;
             let verified = match control.expected {
                 // The report is the evidence; the exit code is not consulted.
                 Some(kind) => {
@@ -543,9 +608,7 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                         && observed.iter().any(|seen| seen == kind)
                 }
                 None => {
-                    run.succeeded()
-                        && observed.is_empty()
-                        && !diagnostics::has_fragment(&run.stderr)
+                    run.succeeded() && observed.is_empty() && !diagnostics::has_fragment(&stderr)
                 }
             };
             runs.push(ControlRun {
@@ -556,6 +619,7 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                 exit_code: run.exit_code,
                 signal: run.signal,
                 verified,
+                streams,
             });
         }
     }
@@ -593,8 +657,14 @@ mod tests {
         assert!(Profile::AsanUbsan.unsupported().is_none());
         assert_eq!(Profile::AsanUbsan.families().len(), 2);
         for profile in [Profile::Tsan, Profile::Msan, Profile::Coverage] {
-            assert_eq!(profile.unsupported(), Some(NOT_IMPLEMENTED));
+            assert_eq!(profile.unsupported(), Some(Unsupported::NotImplemented));
+            assert_eq!(profile.name().parse::<Profile>(), Ok(profile));
         }
+        assert!("asan".parse::<Profile>().is_err());
+        assert_eq!(
+            serde_json::to_value(Unsupported::NotImplemented).unwrap(),
+            "not_implemented"
+        );
         assert!(serde_json::from_str::<Profile>("\"asan\"").is_err());
     }
 
@@ -746,7 +816,7 @@ mod tests {
             (plans[1].profile, plans[1].required),
             (Profile::Tsan, false)
         );
-        assert_eq!(plans[1].unsupported.as_deref(), Some(NOT_IMPLEMENTED));
+        assert_eq!(plans[1].unsupported, Some(Unsupported::NotImplemented));
         assert!(plans[1].compile_args.is_empty() && plans[1].runtime_env.is_empty());
         let environment = environment(&plans[0]);
         assert_eq!(environment["LC_ALL"], "C");
@@ -779,6 +849,11 @@ mod tests {
 
     #[test]
     fn control_conclusion_needs_a_built_program_and_every_run_verified() {
+        let silent = || Streams {
+            stdout: StreamRecord::of(b"", false),
+            stderr: StreamRecord::of(b"", false),
+            sanitizer_log: None,
+        };
         let run = |expected: Option<&str>, verified: bool| ControlRun {
             mode: "m".into(),
             expected: expected.map(String::from),
@@ -787,6 +862,7 @@ mod tests {
             exit_code: Some(if expected.is_some() { 97 } else { 0 }),
             signal: None,
             verified,
+            streams: silent(),
         };
         let controls = |runs: Vec<ControlRun>, built: bool| Controls {
             status: ControlStatus::Failed,
@@ -795,9 +871,10 @@ mod tests {
                 arguments: Vec::new(),
                 process: serde_json::from_value(serde_json::json!({
                     "termination": "exited", "exit_code": 0, "signal": null, "duration_ms": 1,
-                    "stdout": "", "stderr": "", "captured_bytes": 0, "output_truncated": false
+                    "captured_bytes": 0, "output_truncated": false
                 }))
                 .unwrap(),
+                streams: silent(),
                 program_sha256: built.then(|| "0".repeat(64)),
             },
             runs,

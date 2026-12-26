@@ -50,17 +50,29 @@ impl std::fmt::Display for Termination {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What the supervisor observed about one process: enumerations and numbers
+/// only. What the process wrote is kept apart, in [`Finished`], so that text a
+/// process chose can never be stored as a fact about it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessResult {
     pub termination: Termination,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub duration_ms: u64,
-    pub stdout: String,
-    pub stderr: String,
+    /// Bytes captured from standard output and standard error together.
     pub captured_bytes: usize,
+    /// The capture reached `output_bytes`; the process was stopped there.
     pub output_truncated: bool,
+}
+
+/// A supervised process after it ended: the facts, and the bytes it wrote.
+#[derive(Debug, Clone)]
+pub struct Finished {
+    pub result: ProcessResult,
+    pub stdout: Vec<u8>,
+    /// Standard error; for `supervisor_error`, the supervisor's own message.
+    pub stderr: Vec<u8>,
 }
 
 struct ChildGroup {
@@ -148,41 +160,43 @@ pub struct Invocation<'a> {
     pub output_bytes: usize,
 }
 
-impl ProcessResult {
-    /// A result for work the supervisor could not start or observe.
-    pub fn supervisor_error(error: String) -> Self {
+impl Finished {
+    /// A process that never ran, or that the supervisor could not observe.
+    fn without_process(termination: Termination, message: String) -> Self {
         Self {
-            termination: Termination::SupervisorError,
-            exit_code: None,
-            signal: None,
-            duration_ms: 0,
-            stdout: String::new(),
-            stderr: error,
-            captured_bytes: 0,
-            output_truncated: false,
+            result: ProcessResult {
+                termination,
+                exit_code: None,
+                signal: None,
+                duration_ms: 0,
+                captured_bytes: 0,
+                output_truncated: false,
+            },
+            stdout: Vec::new(),
+            stderr: message.into_bytes(),
         }
+    }
+
+    /// A result for work the supervisor could not start or observe. The
+    /// supervisor's message takes the place of standard error.
+    pub fn supervisor_error(error: String) -> Self {
+        Self::without_process(Termination::SupervisorError, error)
     }
 }
 
 /// Run under the supervisor; a failure to start or observe the process is
 /// recorded as `supervisor_error` instead of being lost.
-pub fn execute(invocation: Invocation<'_>, cancelled: &AtomicBool) -> ProcessResult {
-    run(invocation, cancelled).unwrap_or_else(ProcessResult::supervisor_error)
+pub fn execute(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Finished {
+    run(invocation, cancelled).unwrap_or_else(Finished::supervisor_error)
 }
 
-pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<ProcessResult> {
+pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finished> {
     let start = Instant::now();
     if cancelled.load(Ordering::Acquire) {
-        return Ok(ProcessResult {
-            termination: Termination::Cancelled,
-            exit_code: None,
-            signal: None,
-            duration_ms: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-            captured_bytes: 0,
-            output_truncated: false,
-        });
+        return Ok(Finished::without_process(
+            Termination::Cancelled,
+            String::new(),
+        ));
     }
     let mut command = Command::new(invocation.program);
     command
@@ -309,15 +323,17 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Process
             &mut truncated,
         )?;
     }
-    Ok(ProcessResult {
-        termination,
-        exit_code: status.code(),
-        signal: status.signal(),
-        duration_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        captured_bytes,
-        output_truncated: truncated,
+    Ok(Finished {
+        result: ProcessResult {
+            termination,
+            exit_code: status.code(),
+            signal: status.signal(),
+            duration_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            captured_bytes,
+            output_truncated: truncated,
+        },
+        stdout,
+        stderr,
     })
 }
 

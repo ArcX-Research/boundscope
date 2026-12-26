@@ -6,16 +6,18 @@
 //! and describes its evidence.
 //!
 //! To add a kind, give its module `Plan`, `Evidence` and `Comparison` types
-//! with `prepare`, `run`, `verify`, `expected_files` and `summarize`, then
-//! route it in the `match` blocks of this file. Nothing else needs to change.
+//! with `prepare`, `run`, `verify`, `expected_files`, `streams` and
+//! `summarize`, then route it in the `match` blocks of this file. Nothing
+//! else needs to change.
 use crate::{
     Result,
     config::{Catalog, Target, TargetKind},
     files::Directory,
     instrument::BuiltProgram,
     isolation::Isolation,
-    model::{Execution, OperationKind, Outcome},
+    model::{Execution, Limitation, OperationKind, Outcome},
     report::{Report, Staging},
+    stream::{StreamRecord, StreamRef},
     toolchain::Toolchain,
     trace::Trace,
 };
@@ -92,6 +94,15 @@ impl Evidence {
         }
     }
 
+    /// Every captured stream this evidence records, with its address. The
+    /// report reader checks each against the evidence files.
+    pub fn streams(&self) -> Vec<(StreamRef, &StreamRecord)> {
+        match self {
+            Self::Cases(evidence) => evidence.streams(),
+            Self::Fuzz(_) | Self::Proof(_) | Self::Static(_) => Vec::new(),
+        }
+    }
+
     /// Check saved evidence against its definition, and that it supports the
     /// outcome and execution the report states.
     pub fn verify(&self, report: &Report) -> Result<()> {
@@ -156,7 +167,7 @@ pub struct Verdict {
     pub outcome: Outcome,
     pub execution: Execution,
     /// What this run did not establish, generated from what was done.
-    pub limitations: Vec<String>,
+    pub limitations: Vec<Limitation>,
     /// Present exactly when the context had a baseline.
     pub comparison: Option<ComparisonDetail>,
     /// Programs the run built and executed. The engine verifies them once

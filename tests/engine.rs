@@ -3,14 +3,18 @@
 mod common;
 
 use boundscope::{
+    checks::cases::Observation,
     config::Catalog,
-    model::{CaseStatus, Execution, Outcome},
+    instrument::Profile,
+    model::{CaseStatus, Execution, Limitation, Outcome},
     process::Termination,
     report::Store,
+    stream::{StreamName, StreamRecord, StreamSource},
     trace::{self, Event, Phase},
 };
 use common::{
-    Fixture, build_stderr, built, case, cases, comparison, profile, require, stdout, wire,
+    Fixture, build_stderr, built, case, cases, comparison, profile, require, stderr, stdout,
+    stream_of, wire,
 };
 use serde_json::{Value, json};
 use std::{
@@ -66,6 +70,126 @@ fn real_sanitizers_distinguish_controls_and_both_error_families() {
     assert_eq!(mode(fixture.saved(&report.id).join("report.json")), 0o600);
     assert_eq!(mode(fixture.saved(&report.id)), 0o700);
     assert!(fixture.leftovers().is_empty());
+    // What the result does not establish is stated in codes, not sentences.
+    for limitation in [
+        Limitation::DeclaredInputsOnly,
+        Limitation::NotSandboxed,
+        Limitation::ControlsAreSpotChecks {
+            profile: Profile::AsanUbsan,
+        },
+    ] {
+        assert!(report.limitations.contains(&limitation), "{limitation:?}");
+    }
+    let summary = report.summary();
+    assert_eq!(
+        summary["limitations"][0],
+        json!({"code": "declared_inputs_only"})
+    );
+    assert!(summary.get("interpretation").is_none());
+}
+
+#[test]
+fn captured_output_lives_in_stream_files_and_reads_back_in_bounded_pages() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("flood")]);
+    fixture.edit_target(|target| target["limits"]["output_bytes"] = json!(2048));
+    let report = fixture.check();
+    let saved = fixture.saved(&report.id);
+    let store = fixture.store();
+    // Nothing a process printed is inside report.json.
+    let document = fs::read_to_string(saved.join("report.json")).unwrap();
+    assert!(!document.contains("received: hello"));
+    assert!(!document.contains("xxxxxxxx"));
+    // A stream is a file of the exact bytes; an empty stream has a record and no file.
+    let file = saved.join("streams/asan-ubsan/cases/safe.stdout");
+    assert_eq!(fs::read(&file).unwrap(), b"received: hello\n");
+    assert!(!saved.join("streams/asan-ubsan/cases/safe.stderr").exists());
+    let safe = &cases(&report)[0];
+    assert_eq!(
+        safe.streams.stdout,
+        StreamRecord::of(b"received: hello\n", false)
+    );
+    assert_eq!(safe.streams.stderr, StreamRecord::of(b"", false));
+    assert_eq!(stderr(&fixture, &report, "safe"), "");
+
+    let stdout = stream_of(
+        &report,
+        StreamSource::Case("safe".into()),
+        StreamName::Stdout,
+    );
+    let page = store.read_stream(&report.id, &stdout, 10, 5).unwrap();
+    assert_eq!(
+        (
+            page.bytes.as_slice(),
+            page.total_bytes,
+            page.truncated_capture
+        ),
+        (&b"hello"[..], 16, false)
+    );
+    let read = |offset, max| store.read_stream(&report.id, &stdout, offset, max).unwrap();
+    assert_eq!(read(15, 100).bytes, b"\n");
+    assert!(read(16, 5).bytes.is_empty());
+    assert!(read(usize::MAX, usize::MAX).bytes.is_empty());
+    assert_eq!((read(0, 0).bytes.len(), read(0, 0).total_bytes), (0, 16));
+
+    // A capture that reached its limit says so, and stays within the limit.
+    let flood = stream_of(
+        &report,
+        StreamSource::Case("flood".into()),
+        StreamName::Stdout,
+    );
+    let cut = store
+        .read_stream(&report.id, &flood, 0, usize::MAX)
+        .unwrap();
+    assert!(cut.truncated_capture);
+    assert_eq!(cut.total_bytes, 2048);
+    assert!(cut.bytes.iter().all(|byte| *byte == b'x'));
+    assert!(cases(&report)[1].streams.stderr.truncated);
+
+    // Only recorded streams exist, and their names never come from text.
+    for absent in ["absent", "../../targets", "safe.stdout"] {
+        let unknown = stream_of(
+            &report,
+            StreamSource::Case(absent.into()),
+            StreamName::Stdout,
+        );
+        assert!(
+            store.read_stream(&report.id, &unknown, 0, 1).is_err(),
+            "{absent}"
+        );
+    }
+    let log = stream_of(&report, StreamSource::Build, StreamName::SanitizerLog);
+    let error = store.read_stream(&report.id, &log, 0, 1).unwrap_err();
+    assert!(error.contains("no such stream was recorded"), "{error}");
+
+    // A stream is verified like every other evidence file.
+    fs::write(&file, b"received: HELLO\n").unwrap();
+    let error = store.read_stream(&report.id, &stdout, 0, 16).unwrap_err();
+    assert!(error.contains("fingerprint mismatch"), "{error}");
+    assert!(store.load(&report.id).is_err());
+    fs::remove_file(&file).unwrap();
+    assert!(store.load(&report.id).is_err());
+    fs::write(&file, b"received: hello\n").unwrap();
+    store.load(&report.id).unwrap();
+    // A file planted for a stream that captured nothing is never served.
+    fs::write(
+        saved.join("streams/asan-ubsan/cases/safe.stderr"),
+        b"planted",
+    )
+    .unwrap();
+    assert_eq!(stderr(&fixture, &report, "safe"), "");
+    // A record edited to describe other content is refused.
+    common::rewrite_report(&saved, |document| {
+        let record = &mut document["evidence"]["profiles"][0]["cases"][0]["streams"]["stdout"];
+        record["sha256"] = json!("0".repeat(64));
+    });
+    let error = store.load(&report.id).unwrap_err();
+    assert!(
+        error.contains("saved stream differs from its record"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -91,11 +215,13 @@ fn fixed_source_retest_preserves_baseline_and_rejects_changed_inputs() {
     assert_eq!(compared.earlier, Some(CaseStatus::SanitizerError));
     assert_eq!(compared.current, Some(CaseStatus::NoErrorObserved));
     assert_eq!(compared.resolved.len(), 1);
-    assert!(
-        wire(&compared.observation)
-            .as_str()
-            .unwrap()
-            .contains("not observed")
+    assert_eq!(
+        compared.observation,
+        Observation::EarlierDiagnosticNotObserved
+    );
+    assert_eq!(
+        wire(&compared.observation),
+        "earlier_diagnostic_not_observed"
     );
     assert_eq!(fs::read(&saved).unwrap(), original);
     fixture.edit_target(|target| target["cases"][0]["args"] = json!(["3"]));

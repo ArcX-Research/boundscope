@@ -39,7 +39,16 @@ pub struct IsolationFacts {
     /// True only when the backend demonstrated its restrictions for this run.
     pub verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub detail: Option<IsolationDetail>,
+}
+
+/// Why isolation did not apply as requested. A code, not a sentence; a
+/// backend adds the variants it needs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationDetail {
+    /// This build has no isolation backend; programs ran unsandboxed.
+    NoBackend,
 }
 
 /// The isolation resolved for one run and handed to every child process.
@@ -54,7 +63,7 @@ impl Isolation {
     pub fn resolve(policy: Policy) -> Result<Self> {
         let detail = match policy {
             Policy::Off => None,
-            Policy::Auto => Some("no isolation backend in this build; ran unsandboxed".into()),
+            Policy::Auto => Some(IsolationDetail::NoBackend),
             Policy::Required => {
                 return Err(
                     "isolation is required, but this build has no isolation backend; nothing was compiled or executed"
@@ -114,12 +123,12 @@ mod tests {
         let auto = Isolation::resolve(Policy::Auto).unwrap();
         assert_eq!(auto.facts().backend, "none");
         assert!(!auto.facts().verified && !auto.sandboxed());
-        assert!(
-            auto.facts()
-                .detail
-                .as_ref()
-                .unwrap()
-                .contains("unsandboxed")
+        assert_eq!(auto.facts().detail, Some(IsolationDetail::NoBackend));
+        assert_eq!(
+            serde_json::to_value(auto.facts()).unwrap(),
+            serde_json::json!({
+                "policy": "auto", "backend": "none", "verified": false, "detail": "no_backend"
+            })
         );
         let off = Isolation::resolve(Policy::Off).unwrap();
         assert_eq!(off.facts(), Isolation::none().facts());

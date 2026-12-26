@@ -92,6 +92,9 @@ class Interfaces(unittest.TestCase):
         # A bare relative config filename exercises default working-directory resolution.
         return subprocess.run([str(CLI), "--config", "targets.json", "--store", str(self.store), *args], cwd=self.root, env=env, text=True, capture_output=True, timeout=60)
 
+    def stream(self, report_id, *args):
+        return subprocess.run([str(CLI), "--store", str(self.store), "stream", report_id, *args], cwd=self.root, capture_output=True, timeout=60)
+
     def test_cli_exit_codes_and_real_diagnostics(self):
         clean = self.cli("check", "fixture")
         self.assertEqual(clean.returncode, 0, clean.stderr)
@@ -220,7 +223,9 @@ class Interfaces(unittest.TestCase):
         cases = report["evidence"]["profiles"][0]["cases"]
         self.assertEqual(len(cases), 1)
         self.assertEqual(cases[0]["status"], "cancelled")
-        child_pid = int(cases[0]["process"]["stdout"].strip())
+        # Output is evidence beside the report, never text inside it.
+        self.assertNotIn("stdout", cases[0]["process"])
+        child_pid = int((reports[0].parent / "streams/asan-ubsan/cases/child.stdout").read_text().strip())
         # A killed orphan can briefly remain a zombie until the OS reaps it.
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True).stdout.strip()
         self.assertTrue(not state or state.startswith("Z"), f"descendant still running: {state}")
@@ -271,8 +276,23 @@ int main(int argc, char **argv) {
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = json.loads(completed.stdout)
         saved = (self.store / report["id"] / "report.json").read_text()
+        # The definition records the arguments; what the program printed is
+        # kept in stream files and never inside the report.
         self.assertIn("argument-canary-123", saved)
-        self.assertIn("source-canary-456", saved)
+        self.assertNotIn("source-canary-456", saved)
+        self.assertNotIn("source-canary-456", completed.stdout)
+        printed = self.stream(report["id"], "--case", "private-case", "--name", "stdout")
+        self.assertEqual(printed.stdout, b"argument-canary-123\nsource-canary-456\n")
+        echoed = self.stream(report["id"], "--case", "private-case", "--name", "stderr", "--profile", "asan-ubsan")
+        self.assertEqual(echoed.stdout, b"input-canary-789\n")
+        quiet = self.stream(report["id"], "--build", "--name", "stderr")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, b""))
+        for arguments in (["--case", "absent", "--name", "stdout"], ["--case", "../../targets", "--name", "stdout"],
+                          ["--case", "private-case", "--name", "stdout", "--profile", "tsan"],
+                          ["--case", "private-case", "--build", "--name", "stdout"], ["--name", "stdout"],
+                          ["--case", "private-case"], ["--case", "private-case", "--name", "stdin"]):
+            refused = self.stream(report["id"], *arguments)
+            self.assertEqual((refused.returncode, refused.stdout), (2, b""), arguments)
         trace_result = self.cli("trace", report["trace_id"])
         self.assertEqual(trace_result.returncode, 0, trace_result.stderr)
         trace_text = trace_result.stdout

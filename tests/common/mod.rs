@@ -10,6 +10,7 @@ use boundscope::{
     },
     engine::Engine,
     report::{Report, Store},
+    stream::{StreamName, StreamRef, StreamSource},
 };
 use serde_json::{Value, json};
 use std::{
@@ -257,25 +258,53 @@ pub fn built(report: &Report) -> bool {
         .is_some_and(|build| build.process.succeeded() && build.program_sha256.is_some())
 }
 
-/// Standard output of a case of the first profile, decoded for comparison.
-pub fn stdout(_fixture: &Fixture, report: &Report, case_id: &str) -> String {
-    executed(report, case_id).process.stdout.clone()
+/// Address of a stream of the first profile.
+pub fn stream_of(report: &Report, source: StreamSource, name: StreamName) -> StreamRef {
+    StreamRef {
+        profile: profile(report).profile,
+        source,
+        name,
+    }
+}
+
+/// The whole of one captured stream, read back through the store.
+pub fn stream(
+    fixture: &Fixture,
+    report: &Report,
+    source: StreamSource,
+    name: StreamName,
+) -> Vec<u8> {
+    fixture
+        .store()
+        .read_stream(&report.id, &stream_of(report, source, name), 0, usize::MAX)
+        .unwrap()
+        .bytes
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).expect("the fixture prints UTF-8")
+}
+
+/// Standard output of a case of the first profile.
+pub fn stdout(fixture: &Fixture, report: &Report, case_id: &str) -> String {
+    let source = StreamSource::Case(case_id.into());
+    text(stream(fixture, report, source, StreamName::Stdout))
 }
 
 /// Standard error of a case of the first profile.
-pub fn stderr(_fixture: &Fixture, report: &Report, case_id: &str) -> String {
-    executed(report, case_id).process.stderr.clone()
+pub fn stderr(fixture: &Fixture, report: &Report, case_id: &str) -> String {
+    let source = StreamSource::Case(case_id.into());
+    text(stream(fixture, report, source, StreamName::Stderr))
 }
 
 /// Standard error of the target build of the first profile.
-pub fn build_stderr(_fixture: &Fixture, report: &Report) -> String {
-    profile(report)
-        .build
-        .as_ref()
-        .expect("a build")
-        .process
-        .stderr
-        .clone()
+pub fn build_stderr(fixture: &Fixture, report: &Report) -> String {
+    text(stream(
+        fixture,
+        report,
+        StreamSource::Build,
+        StreamName::Stderr,
+    ))
 }
 
 /// The result of one executed case of the first profile.

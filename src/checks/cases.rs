@@ -13,9 +13,10 @@ use crate::{
     instrument::{
         self, BuildRecord, Compile, ControlRunner, ControlStatus, Controls, Profile, ProfilePlan,
     },
-    model::{CaseStatus, Execution, Outcome},
+    model::{CaseStatus, Execution, Limitation, Outcome},
     process::{self, Invocation, ProcessResult, Termination},
     report::{Report, private_dir},
+    stream::{StreamRecord, StreamRef, StreamSource, Streams},
     toolchain::base_environment,
     trace::Phase,
 };
@@ -26,8 +27,6 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
-
-const INTERPRETATION: &str = "No errors observed applies only to these inputs and this instrumented build; it is not proof of memory safety.";
 
 /// The exact standard input of one case.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +71,8 @@ pub struct CaseResult {
     pub status: CaseStatus,
     pub findings: Vec<Finding>,
     pub process: ProcessResult,
+    /// What the case printed, kept as evidence files.
+    pub streams: Streams,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,8 +80,6 @@ pub struct CaseResult {
 pub struct ProfileRun {
     pub profile: Profile,
     pub status: ProfileStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
     /// Absent when nothing ran under the profile.
     pub controls: Option<Controls>,
     /// The target build. Absent when nothing ran under the profile.
@@ -100,6 +99,29 @@ pub struct Evidence {
     pub cancelled: bool,
 }
 
+/// What two executions of one case show together. `same_diagnostic_persists`
+/// and `different_diagnostic_observed` are kept apart: after a change that
+/// trades one error for another, the earlier error is gone and the case is
+/// still not fixed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    /// The earlier diagnostic was not observed, and nothing else was.
+    EarlierDiagnosticNotObserved,
+    NoDiagnosticInEitherExecution,
+    /// The case was quiet before and reports a diagnostic now.
+    NewDiagnosticObserved,
+    /// Exactly the earlier diagnostics were observed again.
+    SameDiagnosticPersists,
+    /// None of the earlier diagnostics was observed; another one was.
+    DifferentDiagnosticObserved,
+    /// An earlier diagnostic was observed again, and the set changed.
+    DiagnosticPersistsAndSetChanged,
+    /// One of the two executions did not run to its own end; nothing is
+    /// established.
+    IncompleteEvidence,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CaseComparison {
@@ -114,7 +136,7 @@ pub struct CaseComparison {
     pub persisting: Vec<String>,
     /// Finding fingerprints seen only in this run.
     pub introduced: Vec<String>,
-    pub observation: String,
+    pub observation: Observation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,12 +191,12 @@ pub fn prepare(target: &Target, catalog: &Catalog, project: &Directory) -> Resul
 
 /// A supervisor intervention decides the status; otherwise a complete finding
 /// does; otherwise only a quiet, successful run counts as no error observed.
-fn case_status(process: &ProcessResult, findings: &[Finding]) -> CaseStatus {
+fn case_status(process: &ProcessResult, findings: &[Finding], stderr: &str) -> CaseStatus {
     if let Some(forced) = CaseStatus::from_termination(process.termination) {
         forced
     } else if !findings.is_empty() {
         CaseStatus::SanitizerError
-    } else if process.succeeded() && !diagnostics::has_fragment(&process.stderr) {
+    } else if process.succeeded() && !diagnostics::has_fragment(stderr) {
         CaseStatus::NoErrorObserved
     } else {
         CaseStatus::ExecutionFailed
@@ -182,11 +204,10 @@ fn case_status(process: &ProcessResult, findings: &[Finding]) -> CaseStatus {
 }
 
 impl ProfileRun {
-    fn idle(plan: &ProfilePlan, status: ProfileStatus, detail: &str) -> Self {
+    fn idle(plan: &ProfilePlan, status: ProfileStatus) -> Self {
         Self {
             profile: plan.profile,
             status,
-            detail: Some(detail.into()),
             controls: None,
             build: None,
             cases: Vec::new(),
@@ -309,19 +330,19 @@ fn compare_case(
     let current = current.map(|case| case.status);
     use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
     let observation = match (earlier, current) {
-        (Some(Diagnosed), Some(Quiet)) => "earlier diagnostic not observed in this retest",
-        (Some(Quiet), Some(Quiet)) => "no diagnostic observed in either execution",
-        (Some(Quiet), Some(Diagnosed)) => "new sanitizer diagnostic observed",
+        (Some(Diagnosed), Some(Quiet)) => Observation::EarlierDiagnosticNotObserved,
+        (Some(Quiet), Some(Quiet)) => Observation::NoDiagnosticInEitherExecution,
+        (Some(Quiet), Some(Diagnosed)) => Observation::NewDiagnosticObserved,
         (Some(Diagnosed), Some(Diagnosed)) => {
             if resolved.is_empty() && introduced.is_empty() {
-                "same sanitizer diagnostic persists"
+                Observation::SameDiagnosticPersists
             } else if persisting.is_empty() {
-                "earlier diagnostic not observed; a different diagnostic is now observed"
+                Observation::DifferentDiagnosticObserved
             } else {
-                "an earlier diagnostic persists and the set of diagnostics changed"
+                Observation::DiagnosticPersistsAndSetChanged
             }
         }
-        _ => "incomplete evidence; no clean comparison established",
+        _ => Observation::IncompleteEvidence,
     };
     CaseComparison {
         case_id: id.into(),
@@ -330,7 +351,7 @@ fn compare_case(
         resolved,
         persisting,
         introduced,
-        observation: observation.into(),
+        observation,
     }
 }
 
@@ -373,28 +394,36 @@ fn compare(target: &Target, earlier: &Evidence, current: &Evidence) -> Compariso
     }
 }
 
-fn limitations(plan: &Plan, evidence: &Evidence) -> Vec<String> {
-    let mut limitations = vec![
-        "Only declared inputs and instrumented code were exercised; no path-coverage claim.".into(),
-        "Leak detection, thread checking, fuzzing and static analysis were not performed.".into(),
-    ];
-    for (planned, run) in plan.profiles.iter().zip(&evidence.profiles) {
-        let name = planned.profile.name();
-        match run.status {
-            ProfileStatus::Unsupported => limitations.push(format!(
-                "Profile {name} was requested but is {}; nothing ran under it.",
-                planned.unsupported.as_deref().unwrap_or("unsupported")
-            )),
-            ProfileStatus::InstrumentUnverified => limitations.push(format!(
-                "Profile {name}: the built-in control did not behave as expected, so nothing observed under this profile shows the absence of errors."
-            )),
-            ProfileStatus::NotRun => {
-                limitations.push(format!("Profile {name} did not run before cancellation."))
+/// What this evidence does not establish, generated from what ran.
+fn limitations(evidence: &Evidence) -> Vec<Limitation> {
+    let ran = |profile: Profile| {
+        evidence.profiles.iter().any(|run| {
+            run.profile == profile
+                && matches!(
+                    run.status,
+                    ProfileStatus::Complete | ProfileStatus::Incomplete
+                )
+        })
+    };
+    // No profile of this build reports leaks: asan-ubsan runs with
+    // detect_leaks=0, because leak checking is not available on every platform.
+    let mut limitations = vec![Limitation::DeclaredInputsOnly, Limitation::LeaksNotChecked];
+    if !ran(Profile::Tsan) {
+        limitations.push(Limitation::DataRacesNotChecked);
+    }
+    if !ran(Profile::Msan) {
+        limitations.push(Limitation::UninitializedReadsNotChecked);
+    }
+    for run in &evidence.profiles {
+        let profile = run.profile;
+        limitations.push(match run.status {
+            ProfileStatus::Unsupported => Limitation::ProfileUnsupported { profile },
+            ProfileStatus::InstrumentUnverified => Limitation::ControlsFailed { profile },
+            ProfileStatus::NotRun => Limitation::ProfileNotRun { profile },
+            ProfileStatus::Complete | ProfileStatus::Incomplete => {
+                Limitation::ControlsAreSpotChecks { profile }
             }
-            ProfileStatus::Complete | ProfileStatus::Incomplete => limitations.push(format!(
-                "Profile {name}: the built-in control showed that known faults were reported in this environment at the time of the run; it does not show that every kind of error is detected."
-            )),
-        }
+        });
     }
     limitations
 }
@@ -430,20 +459,12 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
     let mut profiles = Vec::new();
     let mut programs = Vec::new();
     for planned in &plan.profiles {
-        if let Some(reason) = &planned.unsupported {
-            profiles.push(ProfileRun::idle(
-                planned,
-                ProfileStatus::Unsupported,
-                reason,
-            ));
+        if planned.unsupported.is_some() {
+            profiles.push(ProfileRun::idle(planned, ProfileStatus::Unsupported));
             continue;
         }
         if cancel.load(Ordering::Acquire) {
-            profiles.push(ProfileRun::idle(
-                planned,
-                ProfileStatus::NotRun,
-                "cancelled before this profile started",
-            ));
+            profiles.push(ProfileRun::idle(planned, ProfileStatus::NotRun));
             continue;
         }
         trace.profile(Some(planned.profile));
@@ -476,6 +497,9 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                 limits: &target.limits,
                 isolation,
                 cancel,
+                staging: &mut *staging,
+                profile: planned.profile,
+                source: StreamSource::Build,
             },
             trace,
         )?;
@@ -497,7 +521,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                 let case_directory = directory.join(format!("case-{}", case.id));
                 private_dir(&case_directory.join("home"))?;
                 private_dir(&case_directory.join("tmp"))?;
-                let process = process::execute(
+                let finished = process::execute(
                     Invocation {
                         program: &built.path,
                         args: &case.args,
@@ -510,14 +534,21 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                     },
                     cancel,
                 );
-                trace.process(&process)?;
-                let findings =
-                    diagnostics::parse(&process.stderr, &source, planned.profile.families());
+                trace.process(&finished.result)?;
+                let streams = instrument::capture_output(
+                    staging,
+                    planned.profile,
+                    &StreamSource::Case(case.id.clone()),
+                    &finished,
+                )?;
+                let stderr = String::from_utf8_lossy(&finished.stderr);
+                let findings = diagnostics::parse(&stderr, &source, planned.profile.families());
                 cases.push(CaseResult {
                     id: case.id.clone(),
-                    status: case_status(&process, &findings),
+                    status: case_status(&finished.result, &findings, &stderr),
                     findings,
-                    process,
+                    process: finished.result,
+                    streams,
                 });
             }
         }
@@ -525,23 +556,11 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         let mut run = ProfileRun {
             profile: planned.profile,
             status: ProfileStatus::Incomplete,
-            detail: None,
             controls: Some(controls),
             build: Some(build),
             cases,
         };
         run.status = run.conclusion(planned, target.cases.len());
-        run.detail = match run.status {
-            ProfileStatus::InstrumentUnverified => Some(
-                "the built-in control did not behave as expected; this profile cannot support a clean result"
-                    .into(),
-            ),
-            ProfileStatus::Incomplete if run.build.as_ref().is_some_and(|b| b.program_sha256.is_none()) => {
-                Some("the target build did not produce a program".into())
-            }
-            ProfileStatus::Incomplete => Some("not every case ran to its own end".into()),
-            _ => None,
-        };
         profiles.push(run);
     }
     trace.profile(None);
@@ -555,7 +574,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
     Ok(Verdict {
         comparison: earlier
             .map(|earlier| ComparisonDetail::Cases(compare(target, earlier, &evidence))),
-        limitations: limitations(plan, &evidence),
+        limitations: limitations(&evidence),
         outcome,
         execution,
         evidence: super::Evidence::Cases(evidence),
@@ -564,6 +583,33 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
 }
 
 impl Evidence {
+    /// Every captured stream this evidence records, with its address.
+    pub fn streams(&self) -> Vec<(StreamRef, &StreamRecord)> {
+        let mut streams = Vec::new();
+        for run in &self.profiles {
+            let mut processes: Vec<(StreamSource, &Streams)> = Vec::new();
+            if let Some(controls) = &run.controls {
+                processes.push((StreamSource::ControlBuild, &controls.build.streams));
+                for control in &controls.runs {
+                    processes.push((
+                        StreamSource::Control(control.mode.clone()),
+                        &control.streams,
+                    ));
+                }
+            }
+            if let Some(build) = &run.build {
+                processes.push((StreamSource::Build, &build.streams));
+            }
+            for case in &run.cases {
+                processes.push((StreamSource::Case(case.id.clone()), &case.streams));
+            }
+            for (source, recorded) in processes {
+                streams.extend(recorded.list(run.profile, &source));
+            }
+        }
+        streams
+    }
+
     /// Case inputs, and the control source of every profile that ran.
     pub fn expected_files(&self, report: &Report) -> Vec<PathBuf> {
         let inputs = report
@@ -704,7 +750,6 @@ impl Evidence {
                             "sanitizer": finding.sanitizer,
                             "kind": finding.kind,
                             "cwe": finding.cwe,
-                            "summary": finding.summary,
                             "location": finding.location,
                             "profile": run.profile,
                             "cases": [],
@@ -720,7 +765,6 @@ impl Evidence {
             profiles.push(json!({
                 "profile": run.profile,
                 "status": run.status,
-                "detail": run.detail,
                 "controls": run.controls.as_ref().map(|controls| controls.status),
                 "build_termination": run.build.as_ref().map(|build| build.process.termination),
                 "build_exit_code": run.build.as_ref().and_then(|build| build.process.exit_code),
@@ -738,7 +782,6 @@ impl Evidence {
             ("finding_count", json!(findings.len())),
             ("cases_planned", json!(planned_cases * runnable)),
             ("cases_executed", json!(cases_executed)),
-            ("interpretation", json!(INTERPRETATION)),
         ] {
             summary.insert(key.into(), value);
         }
@@ -750,12 +793,20 @@ impl Evidence {
 mod tests {
     use super::*;
 
-    fn process(termination: &str, exit_code: Option<i32>, stderr: &str) -> ProcessResult {
+    fn process(termination: &str, exit_code: Option<i32>) -> ProcessResult {
         serde_json::from_value(json!({
             "termination": termination, "exit_code": exit_code, "signal": null, "duration_ms": 1,
-            "stdout": "", "stderr": stderr, "captured_bytes": stderr.len(), "output_truncated": false
+            "captured_bytes": 0, "output_truncated": false
         }))
         .unwrap()
+    }
+
+    fn silent() -> Streams {
+        Streams {
+            stdout: StreamRecord::of(b"", false),
+            stderr: StreamRecord::of(b"", false),
+            sanitizer_log: None,
+        }
     }
 
     fn finding(fingerprint: &str) -> Finding {
@@ -771,7 +822,8 @@ mod tests {
             id: id.into(),
             status,
             findings: prints.iter().map(|print| finding(print)).collect(),
-            process: process("exited", Some(0), ""),
+            process: process("exited", Some(0)),
+            streams: silent(),
         }
     }
 
@@ -781,7 +833,7 @@ mod tests {
             required,
             compile_args: Vec::new(),
             runtime_env: BTreeMap::new(),
-            unsupported: (!supported).then(|| "not implemented in this build".into()),
+            unsupported: (!supported).then_some(instrument::Unsupported::NotImplemented),
         }
     }
 
@@ -797,7 +849,6 @@ mod tests {
         ProfileRun {
             profile,
             status,
-            detail: None,
             controls: None,
             build: None,
             cases,
@@ -816,20 +867,26 @@ mod tests {
     fn a_case_is_clean_only_when_it_exits_zero_without_sanitizer_text() {
         let found = [finding("a")];
         assert_eq!(
-            case_status(&process("exited", Some(0), ""), &[]),
+            case_status(&process("exited", Some(0)), &[], ""),
             CaseStatus::NoErrorObserved
         );
         assert_eq!(
-            case_status(&process("exited", Some(97), "report"), &found),
+            case_status(&process("exited", Some(97)), &found, "report"),
             CaseStatus::SanitizerError
         );
         // A complete finding still counts when the process died from a signal.
-        let mut signalled = process("exited", None, "report");
+        let mut signalled = process("exited", None);
         signalled.signal = Some(6);
-        assert_eq!(case_status(&signalled, &found), CaseStatus::SanitizerError);
-        assert_eq!(case_status(&signalled, &[]), CaseStatus::ExecutionFailed);
         assert_eq!(
-            case_status(&process("exited", Some(3), ""), &[]),
+            case_status(&signalled, &found, "report"),
+            CaseStatus::SanitizerError
+        );
+        assert_eq!(
+            case_status(&signalled, &[], "report"),
+            CaseStatus::ExecutionFailed
+        );
+        assert_eq!(
+            case_status(&process("exited", Some(3)), &[], ""),
             CaseStatus::ExecutionFailed
         );
         // Runtime failures and cut-off reports are never clean, even with exit 0.
@@ -842,7 +899,7 @@ mod tests {
             "AddressSanitizer:DEADLYSIGNAL",
         ] {
             assert_eq!(
-                case_status(&process("exited", Some(0), stderr), &[]),
+                case_status(&process("exited", Some(0)), &[], stderr),
                 CaseStatus::ExecutionFailed,
                 "{stderr}"
             );
@@ -856,7 +913,7 @@ mod tests {
             ("output_incomplete", CaseStatus::OutputIncomplete),
             ("supervisor_error", CaseStatus::SupervisorError),
         ] {
-            assert_eq!(case_status(&process(termination, None, ""), &found), status);
+            assert_eq!(case_status(&process(termination, None), &found, ""), status);
         }
     }
 
@@ -975,7 +1032,7 @@ mod tests {
             Some(case("c", Diagnosed, &["aa"])),
             Some(case("c", Diagnosed, &["aa"])),
         );
-        assert_eq!(same.observation, "same sanitizer diagnostic persists");
+        assert_eq!(same.observation, Observation::SameDiagnosticPersists);
         assert_eq!(
             (
                 same.resolved.len(),
@@ -990,7 +1047,7 @@ mod tests {
         );
         assert_eq!(
             different.observation,
-            "earlier diagnostic not observed; a different diagnostic is now observed"
+            Observation::DifferentDiagnosticObserved
         );
         assert_eq!(different.resolved, ["aa"]);
         assert_eq!(different.introduced, ["bb"]);
@@ -1001,7 +1058,7 @@ mod tests {
         );
         assert_eq!(
             partly.observation,
-            "an earlier diagnostic persists and the set of diagnostics changed"
+            Observation::DiagnosticPersistsAndSetChanged
         );
         assert_eq!(
             (partly.resolved, partly.persisting, partly.introduced),
@@ -1015,14 +1072,11 @@ mod tests {
             Some(case("c", Diagnosed, &["aa"])),
             Some(case("c", Quiet, &[])),
         );
-        assert_eq!(
-            fixed.observation,
-            "earlier diagnostic not observed in this retest"
-        );
+        assert_eq!(fixed.observation, Observation::EarlierDiagnosticNotObserved);
         assert_eq!(fixed.resolved, ["aa"]);
         assert_eq!(
             observe(Some(case("c", Quiet, &[])), Some(case("c", Quiet, &[]))).observation,
-            "no diagnostic observed in either execution"
+            Observation::NoDiagnosticInEitherExecution
         );
         assert_eq!(
             observe(
@@ -1030,7 +1084,7 @@ mod tests {
                 Some(case("c", Diagnosed, &["aa"]))
             )
             .observation,
-            "new sanitizer diagnostic observed"
+            Observation::NewDiagnosticObserved
         );
         // Anything short of two complete observations establishes nothing.
         for (earlier, current) in [
@@ -1043,16 +1097,55 @@ mod tests {
             (Some(case("c", Diagnosed, &["aa"])), None),
         ] {
             let compared = observe(earlier, current);
-            assert_eq!(
-                compared.observation,
-                "incomplete evidence; no clean comparison established"
-            );
+            assert_eq!(compared.observation, Observation::IncompleteEvidence);
         }
         let missing = observe(Some(case("c", Diagnosed, &["aa"])), None);
         assert_eq!((missing.earlier, missing.current), (Some(Diagnosed), None));
+        let wire = serde_json::to_value(&missing).unwrap();
+        assert_eq!(wire["current"], Value::Null);
+        assert_eq!(wire["observation"], "incomplete_evidence");
         assert_eq!(
-            serde_json::to_value(&missing).unwrap()["current"],
-            Value::Null
+            serde_json::to_value(Observation::DifferentDiagnosticObserved).unwrap(),
+            "different_diagnostic_observed"
         );
+    }
+
+    #[test]
+    fn limitations_are_generated_from_what_ran() {
+        use ProfileStatus::*;
+        let asan = Profile::AsanUbsan;
+        let listed = |profiles| limitations(&evidence(profiles, false));
+        let complete = listed(vec![ran(asan, Complete, Vec::new())]);
+        assert_eq!(
+            complete,
+            [
+                Limitation::DeclaredInputsOnly,
+                Limitation::LeaksNotChecked,
+                Limitation::DataRacesNotChecked,
+                Limitation::UninitializedReadsNotChecked,
+                Limitation::ControlsAreSpotChecks { profile: asan },
+            ]
+        );
+        let mixed = listed(vec![
+            ran(asan, InstrumentUnverified, Vec::new()),
+            ran(Profile::Tsan, Unsupported, Vec::new()),
+            ran(Profile::Msan, NotRun, Vec::new()),
+        ]);
+        assert_eq!(
+            mixed[4..],
+            [
+                Limitation::ControlsFailed { profile: asan },
+                Limitation::ProfileUnsupported {
+                    profile: Profile::Tsan
+                },
+                Limitation::ProfileNotRun {
+                    profile: Profile::Msan
+                },
+            ]
+        );
+        // A profile that did run lifts the statement about what it checks.
+        let threads = listed(vec![ran(Profile::Tsan, Incomplete, Vec::new())]);
+        assert!(!threads.contains(&Limitation::DataRacesNotChecked));
+        assert!(threads.contains(&Limitation::UninitializedReadsNotChecked));
     }
 }

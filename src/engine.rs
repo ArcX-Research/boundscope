@@ -15,7 +15,7 @@ use crate::{
     files::Directory,
     instrument::Profile,
     isolation::{Isolation, Policy},
-    model::OperationKind,
+    model::{Limitation, OperationKind},
     report::{
         Comparison, DEFINITION_FORMAT, Definition, Platform, Report, RunLock, SCHEMA, Saved,
         Staging, Store, private_dir, valid_report_id,
@@ -79,24 +79,19 @@ fn unix_ms() -> Result<u64> {
         .min(u64::MAX as u128) as u64)
 }
 
-/// Statements that hold for every operation, generated from what applied.
-fn common_limitations(isolation: &Isolation) -> Vec<String> {
+/// Limitations that hold for every operation, generated from what applied.
+fn common_limitations(isolation: &Isolation) -> Vec<Limitation> {
     let sandbox = match isolation.facts().policy {
         _ if isolation.sandboxed() => None,
-        Policy::Off => {
-            Some("Local execution uses your permissions; process limits are not an OS sandbox.")
-        }
-        Policy::Auto | Policy::Required => Some(
-            "Isolation was requested, but this build has no isolation backend: programs ran with your permissions and without an OS sandbox.",
-        ),
+        Policy::Off => Some(Limitation::NotSandboxed),
+        Policy::Auto | Policy::Required => Some(Limitation::IsolationUnavailable),
     };
     sandbox
         .into_iter()
         .chain([
-            "Compiler fingerprints identify the registered executable and the driver it runs, not every system header, library or toolchain component.",
-            "Logs are size-bounded and decoded as UTF-8 with replacement for invalid bytes.",
+            Limitation::ToolchainIdentityPartial,
+            Limitation::OutputBounded,
         ])
-        .map(String::from)
         .collect()
 }
 

@@ -9,8 +9,9 @@ use crate::{
     files::{Directory, rename_new},
     isolation::{IsolationFacts, Policy},
     json,
-    model::{Execution, OperationKind, Outcome},
+    model::{Execution, Limitation, OperationKind, Outcome},
     report_v1,
+    stream::{StreamPage, StreamRecord, StreamRef},
     toolchain::Toolchain,
 };
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ pub const REPORT_BYTES: usize = 64 * 1024 * 1024;
 /// One evidence file, and all evidence files of one report.
 pub const EVIDENCE_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const EVIDENCE_BYTES: usize = 256 * 1024 * 1024;
-pub const EVIDENCE_FILES: usize = 1024;
+pub const EVIDENCE_FILES: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -111,7 +112,8 @@ pub struct Report {
     pub outcome: Outcome,
     pub execution: Execution,
     pub comparison: Option<Comparison>,
-    pub limitations: Vec<String>,
+    /// What this result does not establish, as codes.
+    pub limitations: Vec<Limitation>,
 }
 
 impl Report {
@@ -128,6 +130,7 @@ impl Report {
             ("outcome", json!(self.outcome)),
             ("execution", json!(self.execution)),
             ("comparison", json!(self.comparison)),
+            ("limitations", json!(self.limitations)),
         ] {
             summary.insert(key.into(), value);
         }
@@ -243,6 +246,21 @@ impl Staging {
         Ok(destination)
     }
 
+    /// Save one captured stream and return what the report records about it.
+    /// A stream that captured nothing gets a record and no file.
+    pub fn stream(
+        &mut self,
+        reference: &StreamRef,
+        bytes: &[u8],
+        truncated: bool,
+    ) -> Result<StreamRecord> {
+        let path = reference.path()?;
+        if !bytes.is_empty() {
+            self.capture(&path, bytes)?;
+        }
+        Ok(StreamRecord::of(bytes, truncated))
+    }
+
     /// Create a private directory inside the evidence, such as an include root.
     pub fn directory(&self, relative: &Path) -> Result<PathBuf> {
         let destination = self.path().join(relative);
@@ -254,7 +272,8 @@ impl Staging {
     }
 
     /// Programs under test run with the user's permissions and could rewrite
-    /// the snapshot. Never publish modified files as original evidence.
+    /// the snapshot or the output captured so far. Never publish modified
+    /// files as original evidence.
     pub fn verify(&self) -> Result<()> {
         let evidence = Directory::open(self.path())?;
         for file in &self.files {
@@ -263,7 +282,7 @@ impl Staging {
                 .is_ok_and(|bytes| bytes.len() == file.bytes && digest(&bytes) == file.sha256);
             if !unchanged {
                 return Err(
-                    "source/input snapshot changed during execution; evidence was not published"
+                    "snapshot or captured output changed during execution; evidence was not published"
                         .into(),
                 );
             }
@@ -356,6 +375,46 @@ impl Store {
             }
         })()
         .map_err(|error: String| format!("report {id}: {error}"))
+    }
+
+    /// A bounded part of one captured stream of a saved report: at most
+    /// `max_bytes` bytes starting at `offset`, exactly as captured. The whole
+    /// report is verified first, and the bytes served are checked against
+    /// the stream's recorded digest.
+    pub fn read_stream(
+        &self,
+        report_id: &str,
+        stream: &StreamRef,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<StreamPage> {
+        let report = self.load(report_id)?;
+        let record = report
+            .evidence
+            .streams()
+            .into_iter()
+            .find(|(reference, _)| reference == stream)
+            .map(|(_, record)| record.clone())
+            .ok_or_else(|| format!("report {report_id}: no such stream was recorded"))?;
+        let bytes = if record.bytes == 0 {
+            Vec::new()
+        } else {
+            Directory::open(&self.root)?
+                .directory(Path::new(report_id))?
+                .read(&stream.path()?, EVIDENCE_FILE_BYTES)?
+        };
+        if record != StreamRecord::of(&bytes, record.truncated) {
+            return Err(format!(
+                "report {report_id}: saved stream differs from its record"
+            ));
+        }
+        let start = offset.min(bytes.len());
+        let end = start.saturating_add(max_bytes).min(bytes.len());
+        Ok(StreamPage {
+            bytes: bytes[start..end].to_vec(),
+            total_bytes: record.bytes,
+            truncated_capture: record.truncated,
+        })
     }
 
     /// The newest reports, one entry each: a summary, or `{id, error}` for a
@@ -454,8 +513,10 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
         return Err("saved report parts describe different operations".into());
     }
     // The manifest lists exactly the files this definition and evidence call
-    // for, and each of them still has its recorded size and digest.
-    let expected: BTreeSet<PathBuf> = definition
+    // for, and each of them still has its recorded size and digest. A stream
+    // has a file exactly when it captured something, and its record agrees
+    // with the manifest.
+    let mut expected: BTreeSet<PathBuf> = definition
         .target
         .sources
         .iter()
@@ -463,6 +524,19 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
         .map(|path| Path::new("project").join(path))
         .chain(report.evidence.expected_files(&report))
         .collect();
+    for (reference, record) in report.evidence.streams() {
+        let path = reference.path()?;
+        let listed = report.files.iter().find(|file| file.path == path);
+        let consistent = match listed {
+            Some(file) => {
+                record.bytes > 0 && file.bytes == record.bytes && file.sha256 == record.sha256
+            }
+            None => record.bytes == 0 && record.consistent_when_empty(),
+        };
+        if !consistent || (record.bytes > 0 && !expected.insert(path)) {
+            return Err("saved stream differs from its record".into());
+        }
+    }
     let listed: BTreeSet<&PathBuf> = report.files.iter().map(|file| &file.path).collect();
     if listed.len() != report.files.len()
         || listed.len() != expected.len()
@@ -620,6 +694,10 @@ impl Drop for RunLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        instrument::Profile,
+        stream::{StreamName, StreamSource},
+    };
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -737,10 +815,37 @@ mod tests {
                 .is_err()
         );
         assert_eq!(staging.files().len(), 1);
+        // A stream is a file only when it captured something, and its name
+        // never comes from text.
+        let stream = |source: StreamSource| StreamRef {
+            profile: Profile::AsanUbsan,
+            source,
+            name: StreamName::Stderr,
+        };
+        let build = stream(StreamSource::Build);
+        assert_eq!(
+            staging.stream(&build, b"", false).unwrap(),
+            StreamRecord::of(b"", false)
+        );
+        assert_eq!(staging.files().len(), 1);
+        let record = staging.stream(&build, b"warning", true).unwrap();
+        assert_eq!(record, StreamRecord::of(b"warning", true));
+        assert_eq!(
+            staging.files()[1].path,
+            Path::new("streams/asan-ubsan/build.stderr")
+        );
+        assert!(staging.stream(&build, b"again", false).is_err());
+        assert!(
+            staging
+                .stream(&stream(StreamSource::Case("../x".into())), b"x", false)
+                .is_err()
+        );
+        assert_eq!(staging.files().len(), 2);
         staging.verify().unwrap();
         fs::write(&path, b"int y;").unwrap();
-        assert!(staging.verify().unwrap_err().contains("snapshot changed"));
+        let changed = "changed during execution; evidence was not published";
+        assert!(staging.verify().unwrap_err().contains(changed));
         fs::remove_file(&path).unwrap();
-        assert!(staging.verify().unwrap_err().contains("snapshot changed"));
+        assert!(staging.verify().unwrap_err().contains(changed));
     }
 }

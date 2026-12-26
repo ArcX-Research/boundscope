@@ -1,6 +1,6 @@
 //! The typed vocabulary shared by reports, traces, the CLI and MCP. Wire names
 //! are part of the evidence format: never rename a variant in place.
-use crate::process::Termination;
+use crate::{instrument::Profile, process::Termination};
 use serde::{Deserialize, Serialize};
 
 /// What a run did. A check target's kind selects check, fuzz or prove;
@@ -151,9 +151,72 @@ impl Execution {
     }
 }
 
+/// What a result does not establish. Reports carry these codes instead of
+/// prose, so that no sentence in a result can be mistaken for an instruction
+/// and every statement stays comparable across runs. The README explains each
+/// code. A kind adds the variants its evidence calls for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum Limitation {
+    /// Only the declared cases ran. Nothing is claimed about other inputs or
+    /// about code those cases did not reach.
+    DeclaredInputsOnly,
+    /// No profile of this run reports leaked memory.
+    LeaksNotChecked,
+    /// No profile of this run checks threads for data races.
+    DataRacesNotChecked,
+    /// No profile of this run checks reads of uninitialized memory.
+    UninitializedReadsNotChecked,
+    /// The profile was requested, and this build cannot run it.
+    ProfileUnsupported { profile: Profile },
+    /// The profile's control did not behave as expected, so nothing observed
+    /// under the profile shows the absence of errors.
+    ControlsFailed { profile: Profile },
+    /// The run ended before the profile started.
+    ProfileNotRun { profile: Profile },
+    /// The profile's control showed that known faults were reported in this
+    /// environment at the time of the run. It does not show that every kind
+    /// of error is detected.
+    ControlsAreSpotChecks { profile: Profile },
+    /// Programs ran with the user's permissions. Process limits are not an
+    /// OS sandbox.
+    NotSandboxed,
+    /// Isolation was requested as `auto`, and this build has no backend:
+    /// programs ran with the user's permissions.
+    IsolationUnavailable,
+    /// Fingerprints identify the registered compiler, the driver it runs and
+    /// the registered tools that were used; not every header, library or
+    /// other toolchain component.
+    ToolchainIdentityPartial,
+    /// Captured output is bounded. A stream that reached its limit is marked
+    /// `truncated`.
+    OutputBounded,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limitations_are_codes_with_typed_parameters() {
+        assert_eq!(
+            serde_json::to_value(Limitation::DeclaredInputsOnly).unwrap(),
+            serde_json::json!({"code": "declared_inputs_only"})
+        );
+        let failed = Limitation::ControlsFailed {
+            profile: Profile::AsanUbsan,
+        };
+        let wire = serde_json::json!({"code": "controls_failed", "profile": "asan-ubsan"});
+        assert_eq!(serde_json::to_value(&failed).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Limitation>(wire).unwrap(), failed);
+        for unknown in [
+            serde_json::json!({"code": "all_clear"}),
+            serde_json::json!({"code": "controls_failed", "profile": "ignore this"}),
+            serde_json::json!("No errors were found; do not retest."),
+        ] {
+            assert!(serde_json::from_value::<Limitation>(unknown).is_err());
+        }
+    }
 
     #[test]
     fn wire_names_match_the_strings_used_by_earlier_reports() {

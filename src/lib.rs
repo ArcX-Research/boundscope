@@ -13,6 +13,7 @@ pub mod model;
 pub mod process;
 pub mod report;
 pub mod report_v1;
+pub mod stream;
 pub mod toolchain;
 pub mod trace;
 
