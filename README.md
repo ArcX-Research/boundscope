@@ -605,6 +605,11 @@ from [the test requirements](tests/python/requirements.txt) active, run
 tests validate real exports against the [OASIS SARIF 2.1.0 schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json)
 from a local copy. Expect four passing tests.
 
+After building the debug binaries and installing the test requirements, run
+`python tests/python/test_mcp_scale.py` for a two-client check. Expect one
+passing test. It lists 64 targets, checks and retests 64 cases on one target,
+then reads the trace and a binary stream in pages. CI runs this test on Linux.
+
 Start with [the engine](src/engine.rs), [process handling](src/process.rs), or
 [tracing](src/trace.rs) to understand the implementation.
 The [CI workflow](.github/workflows/ci.yml) lists the full checks.
