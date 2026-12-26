@@ -152,7 +152,7 @@ fn findings_survive_incomplete_execution_and_agent_reads_omit_inputs() {
     assert_eq!(agent(&f, &["verify", id], 0)["integrity"], "consistent");
     let key = agent(&f, &["keygen", "--out", "keys"], 0);
     let envelope = agent(&f, &["attest", id, "--key", "keys/private.pem"], 0);
-    f.write("proof.json", &envelope.to_string());
+    f.write("proof.json", envelope.to_string());
     let verified = agent(
         &f,
         &[
