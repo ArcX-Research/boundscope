@@ -5,6 +5,7 @@ mod common;
 use boundscope::{
     checks::cases::Observation,
     config::Catalog,
+    diagnostics::FrameScope,
     instrument::Profile,
     model::{CaseStatus, Execution, Limitation, Outcome},
     process::Termination,
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -52,6 +54,30 @@ fn real_sanitizers_distinguish_controls_and_both_error_families() {
         wire(&executed[3].findings[0].sanitizer),
         "UndefinedBehaviorSanitizer"
     );
+    // A finding holds enumerations, numbers, names that pass the grammar and
+    // declared files; frames of the runtime and the C library carry no path.
+    let declared = [PathBuf::from("main.c")];
+    for finding in executed.iter().flat_map(|case| &case.findings) {
+        finding.verify(&declared).unwrap();
+        assert!(finding.rejected_fields.is_empty(), "{finding:#?}");
+        let location = finding.location.as_ref().expect("a located finding");
+        assert_eq!(location.file, "main.c");
+        assert!(finding.stack.iter().any(|frame| {
+            frame.scope == FrameScope::Project && frame.function.as_deref() == Some("main")
+        }));
+        for frame in &finding.stack {
+            assert_eq!(frame.file.is_some(), frame.line.is_some());
+            if let Some(file) = &frame.file {
+                assert_eq!(
+                    (file.as_str(), frame.scope),
+                    ("main.c", FrameScope::Project)
+                );
+            }
+        }
+        let value = serde_json::to_value(finding).unwrap();
+        assert!(value.get("summary").is_none() && value.get("description").is_none());
+        assert!(!value.to_string().contains('/'), "{value}");
+    }
     assert_eq!(fixture.store().load(&report.id).unwrap().id, report.id);
     assert_eq!(fixture.store().list(20).unwrap().len(), 1);
     let trace = trace::load(fixture.store(), &report.id).unwrap();

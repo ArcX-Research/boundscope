@@ -189,6 +189,16 @@ pub fn prepare(target: &Target, catalog: &Catalog, project: &Directory) -> Resul
     })
 }
 
+/// The files a finding of this target may name.
+fn declared(target: &Target) -> Vec<PathBuf> {
+    target
+        .sources
+        .iter()
+        .chain(&target.headers)
+        .cloned()
+        .collect()
+}
+
 /// A supervisor intervention decides the status; otherwise a complete finding
 /// does; otherwise only a quiet, successful run counts as no error observed.
 fn case_status(process: &ProcessResult, findings: &[Finding], stderr: &str) -> CaseStatus {
@@ -450,12 +460,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         None => None,
     };
     let snapshot = staging.path().join("project");
-    let files: Vec<PathBuf> = target
-        .sources
-        .iter()
-        .chain(&target.headers)
-        .cloned()
-        .collect();
+    let files = declared(target);
     let mut profiles = Vec::new();
     let mut programs = Vec::new();
     for planned in &plan.profiles {
@@ -639,6 +644,7 @@ impl Evidence {
         if self.cwe_mapping != CWE_MAPPING {
             return mismatch("unknown weakness mapping");
         }
+        let files = declared(target);
         // The definition fixes each input by digest; the manifest must agree.
         if plan.inputs.len() != target.cases.len() {
             return mismatch("planned inputs differ from the cases");
@@ -669,6 +675,17 @@ impl Evidence {
                 {
                     return mismatch("control status is not supported by its runs");
                 }
+                let words = |run: &instrument::ControlRun| {
+                    crate::config::identifier(&run.mode)
+                        && run
+                            .expected
+                            .iter()
+                            .chain(&run.observed)
+                            .all(|kind| diagnostics::known_kind(kind))
+                };
+                if !controls.runs.iter().all(words) {
+                    return mismatch("a control run holds a word outside the vocabulary");
+                }
             }
             // Cases run in order and stop early only when the run is cut short.
             if run.cases.len() > target.cases.len()
@@ -693,6 +710,12 @@ impl Evidence {
                 };
                 if !consistent {
                     return mismatch("a case status is not supported by its process and findings");
+                }
+                if case.findings.len() > diagnostics::FINDINGS {
+                    return mismatch("a case holds more findings than a run records");
+                }
+                for finding in &case.findings {
+                    finding.verify(&files)?;
                 }
             }
             if run.status != run.conclusion(planned, target.cases.len()) {
@@ -719,7 +742,15 @@ impl Evidence {
                         .zip(&self.profiles)
                         .any(|(compared, run)| {
                             compared.profile != run.profile
-                                || compared.cases.iter().any(|case| !known(&case.case_id))
+                                || compared.cases.iter().any(|case| {
+                                    !known(&case.case_id)
+                                        || case
+                                            .resolved
+                                            .iter()
+                                            .chain(&case.persisting)
+                                            .chain(&case.introduced)
+                                            .any(|print| !diagnostics::valid_fingerprint(print))
+                                })
                         })
                 {
                     return mismatch("comparison differs from the definition");
@@ -751,6 +782,7 @@ impl Evidence {
                             "kind": finding.kind,
                             "cwe": finding.cwe,
                             "location": finding.location,
+                            "rejected_fields": finding.rejected_fields,
                             "profile": run.profile,
                             "cases": [],
                         }));
@@ -811,7 +843,7 @@ mod tests {
 
     fn finding(fingerprint: &str) -> Finding {
         serde_json::from_value(json!({
-            "sanitizer": "AddressSanitizer", "kind": "heap-buffer-overflow", "summary": "s",
+            "sanitizer": "AddressSanitizer", "kind": "heap-buffer-overflow",
             "stack": [], "fingerprint": fingerprint
         }))
         .unwrap()
