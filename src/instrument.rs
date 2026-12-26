@@ -9,7 +9,8 @@
 //! Every instrumented process runs through [`observe`]. Its sanitizer runtimes
 //! write their reports to a private directory ([`ProfilePlan::log_variables`]);
 //! findings are read from there and from nowhere else. What the program prints
-//! is kept as evidence and never parsed, so printing a report does not make one.
+//! is kept as evidence and never becomes a finding. The header of a sanitizer
+//! report in it only keeps the run from counting as clean ([`report_header`]).
 use crate::{
     Result,
     config::{Catalog, Language, Limits, Target},
@@ -85,6 +86,10 @@ struct Spec {
     sanitize: [&'static str; 2],
     /// Further flags that configure the instrument.
     flags: &'static [&'static str],
+    /// Linker arguments the instrument needs on this platform.
+    link: &'static [&'static str],
+    /// Arguments of the target build only: see [`ProfilePlan::target_args`].
+    target_flags: &'static [&'static str],
     /// Runtime options, in addition to the base environment.
     environment: &'static [(&'static str, &'static str)],
     /// Variables that receive the registered llvm-symbolizer path.
@@ -103,6 +108,8 @@ const fn unimplemented(name: &'static str) -> Spec {
         unsupported: Some(Unsupported::NotImplemented),
         sanitize: ["", ""],
         flags: &[],
+        link: &[],
+        target_flags: &[],
         environment: &[],
         symbolizer_variables: &[],
         log_variables: &[],
@@ -111,6 +118,75 @@ const fn unimplemented(name: &'static str) -> Spec {
         controls: &[],
     }
 }
+
+/// Options that the ASan and the UBSan runtime both read, from either
+/// variable. They are process-global and the variable parsed last wins, so
+/// both variables carry the same text.
+///
+/// A program can ship defaults of its own (`__asan_default_options` and its
+/// relatives); a value in the environment overrides a default, option by
+/// option. Every option listed here and in the two lists below is one a
+/// default could otherwise use to switch a check off, to lose a report, or
+/// to change what a report looks like. Each has existed for years in the
+/// runtimes this tool is tested with, which ignore an unknown option in
+/// silence while `verbosity` is 0.
+macro_rules! common_options {
+    () => {
+        concat!(
+            // How a report ends the process, and where it goes.
+            "abort_on_error=0:exitcode=97:log_to_syslog=0:log_exe_name=0:log_suffix=:",
+            "verbosity=0:help=0:print_summary=1:color=never:",
+            // What a report looks like.
+            "symbolize=1:symbolize_inline_frames=1:demangle=1:stack_trace_format=DEFAULT:",
+            "strip_path_prefix=:",
+            // The runtime reports fatal signals itself. With 2, a handler the
+            // program installs for one of them is not installed.
+            "handle_segv=2:handle_sigbus=2:handle_abort=2:handle_sigill=2:handle_sigfpe=2:",
+            "handle_sigtrap=2:use_sigaltstack=1:",
+            // Checks in the library functions the runtime intercepts.
+            "strict_string_checks=1:strict_memcmp=1:check_printf=1:intercept_intrin=1:",
+            "intercept_memcmp=1:intercept_memmem=1:intercept_send=1:intercept_stat=1:",
+            "intercept_strchr=1:intercept_strcmp=1:intercept_strlen=1:intercept_strndup=1:",
+            "intercept_strpbrk=1:intercept_strspn=1:intercept_strstr=1:intercept_strtok=1:",
+            // Leaks are not checked on every platform; a failed allocation is
+            // reported instead of returning null.
+            "detect_leaks=0:allocator_may_return_null=0"
+        )
+    };
+}
+
+const ASAN_OPTIONS: &str = concat!(
+    "halt_on_error=1:suppressions=:",
+    "detect_stack_use_after_return=1:min_uar_stack_size_log=16:max_uar_stack_size_log=20:",
+    "check_initialization_order=1:strict_init_order=1:detect_container_overflow=1:",
+    "detect_odr_violation=2:alloc_dealloc_mismatch=1:new_delete_type_mismatch=1:",
+    "check_malloc_usable_size=1:",
+    // Without these the heap, globals or the string functions go unchecked.
+    "poison_heap=1:poison_partial=1:poison_array_cookie=1:allow_user_poisoning=1:",
+    "report_globals=1:replace_str=1:replace_intrin=1:",
+    // Freed memory stays poisoned while it is quarantined; redzones bound
+    // every allocation.
+    "quarantine_size_mb=256:thread_local_quarantine_size_kb=1024:redzone=16:max_redzone=2048:",
+    "start_deactivated=0:",
+    common_options!()
+);
+
+const UBSAN_OPTIONS: &str = concat!(
+    "halt_on_error=1:suppressions=:print_stacktrace=1:report_error_type=1:",
+    common_options!()
+);
+
+/// glibc compiles `signal` as a call of `__sysv_signal` when a program is
+/// built as strict ISO C, and the sanitizer runtime does not see that call:
+/// a handler installed through it would replace the runtime's own, and a
+/// fatal signal would end as whatever the handler does. The alias sends the
+/// call to the runtime's `signal`. The handler then has the semantics glibc
+/// gives `signal` outside strict mode (it stays installed, and interrupted
+/// calls restart).
+#[cfg(target_os = "linux")]
+const SIGNAL_ALIAS: &[&str] = &["-Wl,--defsym=__sysv_signal=signal"];
+#[cfg(not(target_os = "linux"))]
+const SIGNAL_ALIAS: &[&str] = &[];
 
 const fn spec(profile: Profile) -> Spec {
     match profile {
@@ -124,19 +200,22 @@ const fn spec(profile: Profile) -> Spec {
                 "-fno-sanitize-recover=all",
                 "-fsanitize-address-use-after-return=always",
             ],
-            // Common flags are process-global and the UBSan value wins, so
-            // both variables carry the same exit behaviour and report path.
-            // A value in the environment overrides `__asan_default_options`
-            // and its relatives, so everything relied on is pinned here.
+            link: SIGNAL_ALIAS,
+            // The functions a program defines to give the runtimes defaults
+            // and suppressions of its own. A suppression cannot be overridden
+            // from the environment, so the functions are renamed in the
+            // target's source and the runtimes keep their empty ones.
+            target_flags: &[
+                "-D__asan_default_options=__boundscope_unused_asan_default_options",
+                "-D__asan_default_suppressions=__boundscope_unused_asan_default_suppressions",
+                "-D__ubsan_default_options=__boundscope_unused_ubsan_default_options",
+                "-D__ubsan_default_suppressions=__boundscope_unused_ubsan_default_suppressions",
+                "-D__lsan_default_options=__boundscope_unused_lsan_default_options",
+                "-D__lsan_default_suppressions=__boundscope_unused_lsan_default_suppressions",
+            ],
             environment: &[
-                (
-                    "ASAN_OPTIONS",
-                    "abort_on_error=0:halt_on_error=1:exitcode=97:detect_leaks=0:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_container_overflow=1:alloc_dealloc_mismatch=1:detect_odr_violation=2:allocator_may_return_null=0:handle_abort=1:handle_sigtrap=1:handle_sigill=1:handle_segv=1:handle_sigbus=1:handle_sigfpe=1:symbolize=1:log_to_syslog=0:color=never",
-                ),
-                (
-                    "UBSAN_OPTIONS",
-                    "abort_on_error=0:halt_on_error=1:exitcode=97:print_stacktrace=1:report_error_type=1:symbolize=1:log_to_syslog=0:color=never",
-                ),
+                ("ASAN_OPTIONS", ASAN_OPTIONS),
+                ("UBSAN_OPTIONS", UBSAN_OPTIONS),
             ],
             symbolizer_variables: &["ASAN_SYMBOLIZER_PATH", "UBSAN_SYMBOLIZER_PATH"],
             log_variables: &["ASAN_OPTIONS", "UBSAN_OPTIONS"],
@@ -213,6 +292,13 @@ pub struct ProfilePlan {
     pub required: bool,
     /// Instrumentation arguments shared by the control and the target build.
     pub compile_args: Vec<String>,
+    /// Arguments of the target build only, placed after the target's own
+    /// definitions so that none of those can undo them. They rename the
+    /// functions with which a program gives a sanitizer runtime defaults and
+    /// suppressions of its own, so that the runtime never calls them. The
+    /// control defines no such function and is built without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_args: Vec<String>,
     /// Sanitizer options added to the base environment of every run.
     pub runtime_env: BTreeMap<String, String>,
     /// Variables of `runtime_env` that also receive `log_path=<directory>/san`,
@@ -247,6 +333,7 @@ fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
     ];
     args.extend(spec.flags.iter().map(|flag| flag.to_string()));
     args.extend(["-fno-common", "-Wall", "-Wextra", "-Wpedantic"].map(String::from));
+    args.extend(spec.link.iter().map(|flag| flag.to_string()));
     args
 }
 
@@ -266,6 +353,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                     profile,
                     required,
                     compile_args: Vec::new(),
+                    target_args: Vec::new(),
                     runtime_env: BTreeMap::new(),
                     log_variables: Vec::new(),
                     unsupported: Some(reason),
@@ -288,6 +376,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                 profile,
                 required,
                 compile_args: compile_arguments(profile, target),
+                target_args: spec.target_flags.iter().map(|f| f.to_string()).collect(),
                 runtime_env,
                 log_variables: spec.log_variables.iter().map(|v| v.to_string()).collect(),
                 unsupported: None,
@@ -362,14 +451,21 @@ fn run_environment(plan: &ProfilePlan, logs: &Path) -> Result<BTreeMap<String, S
     Ok(environment)
 }
 
-/// Target-specific compiler arguments: definitions, include directories,
-/// sources from the evidence snapshot, and the output path.
-pub fn target_arguments(target: &Target, snapshot: &Path, program: &Path) -> Vec<String> {
+/// Target-specific compiler arguments: definitions, the profile's own
+/// definitions for a target, include directories, sources from the evidence
+/// snapshot, and the output path.
+pub fn target_arguments(
+    plan: &ProfilePlan,
+    target: &Target,
+    snapshot: &Path,
+    program: &Path,
+) -> Vec<String> {
     let mut args: Vec<String> = target
         .defines
         .iter()
         .map(|define| format!("-D{define}"))
         .collect();
+    args.extend(plan.target_args.iter().cloned());
     for dir in &target.include_dirs {
         args.push("-I".into());
         args.push(snapshot.join(dir).to_string_lossy().into_owned());
@@ -540,6 +636,10 @@ pub enum Reason {
     SanitizerExitWithoutReport,
     /// The report directory held a file that formed no complete finding.
     UnparsedReport,
+    /// The report directory held no finding, and what the program printed
+    /// holds the opening or the summary of a sanitizer report: a process
+    /// reported outside the channel, or text was printed to look like it.
+    ReportOutsideChannel,
     /// The report directory held an entry that is not named like a report.
     UnexpectedLogEntry,
     /// More than [`LOG_FILES`] report files; those of the lowest process IDs
@@ -559,7 +659,8 @@ impl Reason {
             Self::NonzeroExit
             | Self::Signal
             | Self::SanitizerExitWithoutReport
-            | Self::UnparsedReport => CaseStatus::ExecutionFailed,
+            | Self::UnparsedReport
+            | Self::ReportOutsideChannel => CaseStatus::ExecutionFailed,
             Self::UnexpectedLogEntry
             | Self::TooManyReports
             | Self::ReportTooLarge
@@ -657,11 +758,62 @@ fn read_log(
     log
 }
 
+/// Every place in `haystack` where `needle` starts.
+fn positions<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(move |(_, window)| *window == needle)
+        .map(|(at, _)| at)
+}
+
+/// Whether captured output holds the opening or the summary of a sanitizer
+/// report: `ERROR: <Name>Sanitizer:`, `SUMMARY: <Name>Sanitizer:`, or the
+/// `<file>:<line>:<column>: runtime error:` of UBSan.
+///
+/// A runtime prints these on standard error when it does not report through
+/// the channel: a child started with an environment of its own has neither
+/// the report path nor the reserved exit code. Anything can print the same
+/// text, so it is never a finding and none of it is kept outside the stream
+/// files. It lowers a result and cannot raise one: a run whose output holds
+/// it is not counted as clean.
+fn report_header(output: &[u8]) -> bool {
+    let named = positions(output, b"Sanitizer:").any(|at| {
+        let name = output[..at]
+            .iter()
+            .rev()
+            .take_while(|byte| byte.is_ascii_alphabetic())
+            .count();
+        let before = &output[..at - name];
+        name > 0 && (before.ends_with(b"ERROR: ") || before.ends_with(b"SUMMARY: "))
+    });
+    named
+        || positions(output, b": runtime error:").any(|at| {
+            let mut before = &output[..at];
+            // The column, then the line.
+            for _ in 0..2 {
+                let digits = before
+                    .iter()
+                    .rev()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                before = &before[..before.len() - digits];
+                if digits == 0 || before.last() != Some(&b':') {
+                    return false;
+                }
+                before = &before[..before.len() - 1];
+            }
+            before
+                .last()
+                .is_some_and(|byte| !byte.is_ascii_whitespace())
+        })
+}
+
 /// The status of a run. A supervisor intervention decides it; otherwise a
 /// report directory that could not be read in full does; otherwise a complete
-/// finding does; and only a quiet exit with an empty report directory counts
-/// as no error observed.
-fn classify(process: &ProcessResult, log: &Log) -> (CaseStatus, Option<Reason>) {
+/// finding does; and only a quiet exit with an empty report directory and no
+/// report header in what was printed counts as no error observed.
+fn classify(process: &ProcessResult, log: &Log, printed: bool) -> (CaseStatus, Option<Reason>) {
     if let Some(forced) = CaseStatus::from_termination(process.termination) {
         return (forced, None);
     }
@@ -671,6 +823,8 @@ fn classify(process: &ProcessResult, log: &Log) -> (CaseStatus, Option<Reason>) 
         return (CaseStatus::SanitizerError, None);
     } else if log.unparsed {
         Reason::UnparsedReport
+    } else if printed {
+        Reason::ReportOutsideChannel
     } else if process.succeeded() {
         return (CaseStatus::NoErrorObserved, None);
     } else if process.exit_code == Some(SANITIZER_EXIT) {
@@ -723,7 +877,9 @@ pub struct Observed {
 /// standard error. Findings come only from those files, read through the
 /// directory's descriptor without following links: at most [`LOG_FILES`]
 /// files and the larger of the target's output limit and [`LOG_BYTES`] in
-/// total. They are kept as the `sanitizer_log` stream.
+/// total. They are kept as the `sanitizer_log` stream. What the program
+/// printed is searched for the header of a report ([`report_header`]) and
+/// for nothing else.
 ///
 /// The program can read the directory's path in its environment. One written
 /// to deceive can write a report there itself, or remove one: that is the
@@ -769,7 +925,8 @@ pub fn observe(run: Run<'_>, staging: &mut Staging, trace: &mut Trace) -> Result
         &log.bytes,
         log.truncated,
     )?);
-    let (status, reason) = classify(&finished.result, &log);
+    let printed = report_header(&finished.stdout) || report_header(&finished.stderr);
+    let (status, reason) = classify(&finished.result, &log, printed);
     Ok(Observed {
         process: finished.result,
         status,
@@ -1093,57 +1250,109 @@ mod tests {
             &catalog(serde_json::json!({})),
         );
         assert_eq!(plans.len(), 1);
-        assert_eq!(
-            plans[0].compile_args,
-            [
-                "--driver-mode=gcc",
-                "-x",
-                "c",
-                "-std=c99",
-                "-O1",
-                "-g",
-                "-gdwarf-4",
-                "-fno-omit-frame-pointer",
-                "-fno-optimize-sibling-calls",
-                "-fsanitize=address,undefined",
-                "-fno-sanitize-recover=all",
-                "-fsanitize-address-use-after-return=always",
-                "-fno-common",
-                "-Wall",
-                "-Wextra",
-                "-Wpedantic"
-            ]
-        );
+        let mut expected = vec![
+            "--driver-mode=gcc",
+            "-x",
+            "c",
+            "-std=c99",
+            "-O1",
+            "-g",
+            "-gdwarf-4",
+            "-fno-omit-frame-pointer",
+            "-fno-optimize-sibling-calls",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fsanitize-address-use-after-return=always",
+            "-fno-common",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+        ];
+        // Only glibc needs the alias, and only its linkers take it.
+        if cfg!(target_os = "linux") {
+            expected.push("-Wl,--defsym=__sysv_signal=signal");
+        }
+        assert_eq!(plans[0].compile_args, expected);
+        // One definition per function a program can give a runtime, for the
+        // target build only.
+        assert_eq!(plans[0].target_args.len(), 6);
+        for (hook, argument) in [
+            "__asan_default_options",
+            "__asan_default_suppressions",
+            "__ubsan_default_options",
+            "__ubsan_default_suppressions",
+            "__lsan_default_options",
+            "__lsan_default_suppressions",
+        ]
+        .iter()
+        .zip(&plans[0].target_args)
+        {
+            assert_eq!(
+                argument,
+                &format!("-D{hook}=__boundscope_unused_{}", &hook[2..])
+            );
+        }
         let keys: Vec<&str> = plans[0].runtime_env.keys().map(String::as_str).collect();
         assert_eq!(keys, ["ASAN_OPTIONS", "UBSAN_OPTIONS"]);
-        for (variable, options) in &plans[0].runtime_env {
-            for option in [
-                "abort_on_error=0",
-                "halt_on_error=1",
-                "exitcode=97",
-                "symbolize=1",
-                "log_to_syslog=0",
-                "color=never",
-            ] {
-                assert!(
-                    options.split(':').any(|set| set == option),
-                    "{variable} lacks {option}"
-                );
-            }
-        }
-        let asan: Vec<&str> = plans[0].runtime_env["ASAN_OPTIONS"].split(':').collect();
+        let options =
+            |variable: &str| -> Vec<&str> { plans[0].runtime_env[variable].split(':').collect() };
+        let (asan, ubsan) = (options("ASAN_OPTIONS"), options("UBSAN_OPTIONS"));
+        // Options both runtimes read are process-global: both variables
+        // carry them, with the same value.
         for option in [
+            "abort_on_error=0",
+            "exitcode=97",
+            "symbolize=1",
+            "log_to_syslog=0",
+            "log_exe_name=0",
+            "print_summary=1",
+            "verbosity=0",
+            "color=never",
             "detect_leaks=0",
-            "detect_stack_use_after_return=1",
             "strict_string_checks=1",
+            "intercept_strlen=1",
+            // 2: a handler the program installs for the signal is not installed.
+            "handle_segv=2",
+            "handle_sigbus=2",
+            "handle_abort=2",
+            "handle_sigill=2",
+            "handle_sigfpe=2",
+            "handle_sigtrap=2",
+            // Each runtime has its own flag of these names.
+            "halt_on_error=1",
+            "suppressions=",
+        ] {
+            assert!(asan.contains(&option), "ASAN_OPTIONS lacks {option}");
+            assert!(ubsan.contains(&option), "UBSAN_OPTIONS lacks {option}");
+        }
+        for option in [
+            "detect_stack_use_after_return=1",
             "alloc_dealloc_mismatch=1",
-            "handle_abort=1",
-            "handle_segv=1",
+            "poison_heap=1",
+            "poison_partial=1",
+            "allow_user_poisoning=1",
+            "report_globals=1",
+            "replace_str=1",
+            "replace_intrin=1",
+            "quarantine_size_mb=256",
         ] {
             assert!(asan.contains(&option), "{option}");
+            assert!(!ubsan.contains(&option), "{option} is not a UBSan option");
         }
-        let ubsan: Vec<&str> = plans[0].runtime_env["UBSAN_OPTIONS"].split(':').collect();
         assert!(ubsan.contains(&"print_stacktrace=1") && ubsan.contains(&"report_error_type=1"));
+        // No option is set twice, and none carries a value with a separator.
+        for listed in [&asan, &ubsan] {
+            let names: std::collections::BTreeSet<&str> = listed
+                .iter()
+                .map(|option| option.split_once('=').expect("name=value").0)
+                .collect();
+            assert_eq!(names.len(), listed.len());
+            assert!(
+                listed
+                    .iter()
+                    .all(|option| !option.contains([' ', ',', '\'']))
+            );
+        }
 
         // C++ adds vptr, which `undefined` stopped including in Clang 21.
         let cpp = plan(
@@ -1187,6 +1396,7 @@ mod tests {
         );
         assert_eq!(plans[1].unsupported, Some(Unsupported::NotImplemented));
         assert!(plans[1].compile_args.is_empty() && plans[1].runtime_env.is_empty());
+        assert!(plans[1].target_args.is_empty());
         let environment = environment(&plans[0]);
         assert_eq!(environment["LC_ALL"], "C");
         assert!(environment.contains_key("ASAN_OPTIONS"));
@@ -1361,6 +1571,145 @@ mod tests {
         check_report_paths(Path::new("/plain/store/.work-1")).unwrap();
     }
 
+    #[test]
+    fn target_arguments_end_with_the_profile_definitions_so_that_none_can_be_undone() {
+        let target = target(
+            "c",
+            serde_json::json!({"defines": ["A=1", "__asan_default_options=mine"], "include_dirs": ["include"]}),
+        );
+        let plans = plan(&target, &catalog(serde_json::json!({})));
+        let arguments = target_arguments(
+            &plans[0],
+            &target,
+            Path::new("/snapshot"),
+            Path::new("/work/program"),
+        );
+        let mut expected = vec![
+            "-DA=1".to_string(),
+            "-D__asan_default_options=mine".to_string(),
+        ];
+        expected.extend(plans[0].target_args.iter().cloned());
+        expected.extend(
+            [
+                "-I",
+                "/snapshot/include",
+                "/snapshot/main.c",
+                "-o",
+                "/work/program",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(arguments, expected);
+        // The last definition of a name is the one the compiler uses.
+        let own = arguments
+            .iter()
+            .position(|a| a == "-D__asan_default_options=mine");
+        let renamed = arguments
+            .iter()
+            .position(|a| a.starts_with("-D__asan_default_options=__boundscope_unused_"));
+        assert!(own < renamed);
+        // The control is built from `compile_args` alone.
+        assert!(
+            plans[0]
+                .compile_args
+                .iter()
+                .all(|a| !a.contains("default_"))
+        );
+    }
+
+    #[test]
+    fn a_report_header_in_output_is_recognized_and_nothing_else_is() {
+        for printed in [
+            "==4242==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n",
+            "ERROR: AddressSanitizer: SEGV on unknown address",
+            "==1==ERROR: LeakSanitizer: detected memory leaks\n",
+            "SUMMARY: AddressSanitizer: heap-use-after-free main.c:9 in store\n",
+            "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior main.c:5:9\n",
+            "SUMMARY: ThreadSanitizer: data race main.c:5 in worker\n",
+            "==9==ERROR: HWAddressSanitizer: tag-mismatch on address 0x1\n",
+            "main.c:5:9: runtime error: signed integer overflow\n",
+            "worker says\n/src/a b/main.cpp:120:31: runtime error: load of null pointer\n",
+            "x\0y ERROR: MemorySanitizer: use-of-uninitialized-value",
+        ] {
+            assert!(report_header(printed.as_bytes()), "{printed:?}");
+        }
+        for printed in [
+            "",
+            "ok\n",
+            // The line a runtime writes to standard error before a report
+            // that goes through the channel.
+            "AddressSanitizer:DEADLYSIGNAL\n",
+            "the AddressSanitizer: a tool\n",
+            "ERROR: Sanitizer: nothing is named\n",
+            "ERROR: the Sanitizer: no name directly before\n",
+            "ERROR:AddressSanitizer: no space\n",
+            "error: AddressSanitizer: lower case\n",
+            "SUMMARY AddressSanitizer: no colon\n",
+            "WARNING: AddressSanitizer failed to allocate\n",
+            "panic: runtime error: index out of range\n",
+            "main.c:5: runtime error: no column\n",
+            ":5:9: runtime error: no file\n",
+            "main.c 5:9: runtime error: no file before the line\n",
+            "main.c:5:9 runtime error: no colon\n",
+            "main.c:x:9: runtime error: no line\n",
+            "runtime error:",
+            "Sanitizer:",
+        ] {
+            assert!(!report_header(printed.as_bytes()), "{printed:?}");
+        }
+        // Bytes that are not text are searched like any others.
+        let mut noisy = vec![0xff, 0xfe, 0x00];
+        noisy.extend(b"SUMMARY: AddressSanitizer: x");
+        assert!(report_header(&noisy));
+        assert!(!report_header(&[0xff; 64]));
+    }
+
+    #[test]
+    fn a_printed_report_header_lowers_a_result_and_never_raises_one() {
+        let (empty, _keep) = log_of(&[], 4096);
+        let outside = (
+            CaseStatus::ExecutionFailed,
+            Some(Reason::ReportOutsideChannel),
+        );
+        // A quiet exit is no longer clean, and no other exit explains more.
+        for code in [0, 1, SANITIZER_EXIT] {
+            assert_eq!(
+                classify(&exited(code), &empty, true),
+                outside,
+                "exit {code}"
+            );
+        }
+        let mut killed = exited(0);
+        (killed.exit_code, killed.signal) = (None, Some(6));
+        assert_eq!(classify(&killed, &empty, true), outside);
+        // It is not a finding, and it takes nothing from one.
+        let (own, _keep) = log_of(&[("san.100", FREED.as_bytes())], 1 << 20);
+        assert_eq!(
+            classify(&exited(SANITIZER_EXIT), &own, true),
+            (CaseStatus::SanitizerError, None)
+        );
+        // What the channel and the supervisor say comes first.
+        let (text, _keep) = log_of(&[("san.100", b"hello\n")], 1 << 20);
+        assert_eq!(
+            classify(&exited(0), &text, true),
+            (CaseStatus::ExecutionFailed, Some(Reason::UnparsedReport))
+        );
+        let (note, _keep) = log_of(&[("notes.txt", b"")], 1 << 20);
+        assert_eq!(
+            classify(&exited(0), &note, true),
+            (
+                CaseStatus::SanitizerLogIncomplete,
+                Some(Reason::UnexpectedLogEntry)
+            )
+        );
+        let mut timed_out = exited(0);
+        timed_out.termination = Termination::TimedOut;
+        assert_eq!(
+            classify(&timed_out, &empty, true),
+            (CaseStatus::TimedOut, None)
+        );
+    }
+
     const FREED: &str =
         include_str!("../tests/fixtures/diagnostics/llvm-23-symbolizer/use-after-free.stderr");
     const SIGNED: &str =
@@ -1421,12 +1770,16 @@ mod tests {
             ),
             (3, (CaseStatus::ExecutionFailed, Some(Reason::NonzeroExit))),
         ] {
-            assert_eq!(classify(&exited(code), &empty), expected, "exit {code}");
+            assert_eq!(
+                classify(&exited(code), &empty, false),
+                expected,
+                "exit {code}"
+            );
         }
         let mut killed = exited(0);
         (killed.exit_code, killed.signal) = (None, Some(9));
         assert_eq!(
-            classify(&killed, &empty),
+            classify(&killed, &empty, false),
             (CaseStatus::ExecutionFailed, Some(Reason::Signal))
         );
 
@@ -1437,12 +1790,12 @@ mod tests {
         assert_eq!(own.bytes, FREED.as_bytes());
         assert!(!own.truncated && !own.unparsed && own.problem.is_none());
         assert_eq!(
-            classify(&exited(SANITIZER_EXIT), &own),
+            classify(&exited(SANITIZER_EXIT), &own, false),
             (CaseStatus::SanitizerError, None)
         );
         // A report is a finding whatever the exit code says.
         assert_eq!(
-            classify(&exited(0), &own),
+            classify(&exited(0), &own, false),
             (CaseStatus::SanitizerError, None)
         );
 
@@ -1451,7 +1804,7 @@ mod tests {
         assert_eq!(kinds(&child), ["signed-integer-overflow"]);
         assert_eq!(child.reported_by, Some(Reporter::Descendant));
         assert_eq!(
-            classify(&exited(0), &child),
+            classify(&exited(0), &child, false),
             (CaseStatus::SanitizerError, None)
         );
 
@@ -1478,7 +1831,10 @@ mod tests {
         // A supervisor intervention decides the status even beside a finding.
         let mut timed_out = exited(0);
         timed_out.termination = Termination::TimedOut;
-        assert_eq!(classify(&timed_out, &own), (CaseStatus::TimedOut, None));
+        assert_eq!(
+            classify(&timed_out, &own, false),
+            (CaseStatus::TimedOut, None)
+        );
     }
 
     #[test]
@@ -1500,7 +1856,7 @@ mod tests {
             assert_eq!(log.bytes, text.as_bytes());
             for code in [0, 1, SANITIZER_EXIT] {
                 assert_eq!(
-                    classify(&exited(code), &log),
+                    classify(&exited(code), &log, false),
                     (CaseStatus::ExecutionFailed, Some(Reason::UnparsedReport)),
                     "exit {code}: {text:?}"
                 );
@@ -1513,7 +1869,7 @@ mod tests {
         );
         assert!(mixed.unparsed);
         assert_eq!(
-            classify(&exited(0), &mixed),
+            classify(&exited(0), &mixed, false),
             (CaseStatus::SanitizerError, None)
         );
     }
@@ -1545,13 +1901,13 @@ mod tests {
             // What is named like a report is still read, and still a finding.
             assert_eq!(kinds(&log), ["signed-integer-overflow"], "{name}");
             assert_eq!(
-                classify(&exited(SANITIZER_EXIT), &log),
+                classify(&exited(SANITIZER_EXIT), &log, false),
                 incomplete(Reason::UnexpectedLogEntry)
             );
             // Without a finding, an unread entry still keeps the run from clean.
             let (alone, _keep) = log_of(&[(name, b"")], 1 << 20);
             assert_eq!(
-                classify(&exited(0), &alone),
+                classify(&exited(0), &alone, false),
                 incomplete(Reason::UnexpectedLogEntry)
             );
         }
@@ -1573,7 +1929,7 @@ mod tests {
         assert_eq!(many.bytes.len(), LOG_FILES * SIGNED.len());
         assert_eq!(many.reported_by, Some(Reporter::Descendant));
         assert_eq!(
-            classify(&exited(0), &many),
+            classify(&exited(0), &many, false),
             incomplete(Reason::TooManyReports)
         );
         // A directory with more entries than are examined at all.
@@ -1600,7 +1956,7 @@ mod tests {
         assert_eq!(large.bytes.len(), limit);
         assert_eq!(kinds(&large), ["heap-use-after-free"]);
         assert_eq!(
-            classify(&exited(SANITIZER_EXIT), &large),
+            classify(&exited(SANITIZER_EXIT), &large, false),
             incomplete(Reason::ReportTooLarge)
         );
         // A report cut before its summary is no finding, and never clean.
@@ -1610,7 +1966,7 @@ mod tests {
         assert_eq!(cut.bytes.len(), before_summary);
         for code in [0, SANITIZER_EXIT] {
             assert_eq!(
-                classify(&exited(code), &cut),
+                classify(&exited(code), &cut, false),
                 incomplete(Reason::ReportTooLarge)
             );
         }
@@ -1629,7 +1985,7 @@ mod tests {
         assert!(linked.findings.is_empty() && linked.bytes.is_empty());
         assert_eq!(linked.problem, Some(Reason::ReportUnreadable));
         assert_eq!(
-            classify(&exited(0), &linked),
+            classify(&exited(0), &linked, false),
             incomplete(Reason::ReportUnreadable)
         );
         std::fs::remove_file(logs.join("san.100")).unwrap();
@@ -1650,6 +2006,7 @@ mod tests {
                 CaseStatus::ExecutionFailed,
             ),
             (Reason::UnparsedReport, CaseStatus::ExecutionFailed),
+            (Reason::ReportOutsideChannel, CaseStatus::ExecutionFailed),
             (
                 Reason::UnexpectedLogEntry,
                 CaseStatus::SanitizerLogIncomplete,
@@ -1664,6 +2021,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Reason::SanitizerExitWithoutReport).unwrap(),
             "sanitizer_exit_without_report"
+        );
+        assert_eq!(
+            serde_json::to_value(Reason::ReportOutsideChannel).unwrap(),
+            "report_outside_channel"
         );
         assert_eq!(
             serde_json::to_value(Reporter::ProcessAndDescendant).unwrap(),

@@ -112,6 +112,10 @@ impl CaseResult {
                 Reason::Signal => quiet && self.process.signal.is_some(),
                 Reason::SanitizerExitWithoutReport => quiet && exit == Some(SANITIZER_EXIT),
                 Reason::UnparsedReport => self.findings.is_empty(),
+                // A header was found in what the case printed.
+                Reason::ReportOutsideChannel => {
+                    quiet && self.streams.stdout.bytes + self.streams.stderr.bytes > 0
+                }
                 Reason::UnexpectedLogEntry
                 | Reason::TooManyReports
                 | Reason::ReportTooLarge
@@ -505,9 +509,11 @@ fn limitations(evidence: &Evidence) -> Vec<Limitation> {
             }
         });
     }
-    // Every profile that runs anything uses the report channel, and this
-    // build has no isolation backend to keep a program away from it.
+    // Every profile that runs anything instruments source that can exempt
+    // itself, and uses the report channel, which this build has no isolation
+    // backend to keep a program away from.
     if evidence.profiles.iter().any(|run| run.controls.is_some()) {
+        limitations.push(Limitation::SourceCanDisableInstruments);
         limitations.push(Limitation::ReportChannelNotIsolated);
     }
     limitations
@@ -572,7 +578,9 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
         trace.phase(Phase::Build, None)?;
         let program = directory.join("program");
         let mut arguments = planned.compile_args.clone();
-        arguments.extend(instrument::target_arguments(target, &snapshot, &program));
+        arguments.extend(instrument::target_arguments(
+            planned, target, &snapshot, &program,
+        ));
         let (build, built) = instrument::compile(
             Compile {
                 compiler: &toolchain.compiler.path,
@@ -952,6 +960,7 @@ mod tests {
             profile,
             required,
             compile_args: Vec::new(),
+            target_args: Vec::new(),
             runtime_env: BTreeMap::new(),
             log_variables: Vec::new(),
             unsupported: (!supported).then_some(instrument::Unsupported::NotImplemented),
@@ -1051,6 +1060,15 @@ mod tests {
         assert!(!signalled.consistent());
         signalled.process.signal = Some(9);
         assert!(signalled.consistent());
+        // A report header in what the case printed needs something printed,
+        // and an empty channel.
+        let outside = Some(Reason::ReportOutsideChannel);
+        let mut printed = result(ExecutionFailed, outside, Some(0), &[], b"");
+        assert!(!printed.consistent());
+        printed.streams.stderr = StreamRecord::of(b"SUMMARY: AddressSanitizer: x", false);
+        assert!(printed.consistent());
+        printed.streams.sanitizer_log = Some(StreamRecord::of(b"report", false));
+        assert!(!printed.consistent());
 
         // What only an edit can produce.
         let mut unlogged = result(NoErrorObserved, None, Some(0), &[], b"");

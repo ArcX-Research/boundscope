@@ -123,21 +123,38 @@ fn a_compiler_that_changes_while_it_is_used_is_not_published() {
     assert_nothing_published(&fixture);
 }
 
+/// A compiler that builds what it is asked to build, without the arguments
+/// that match a shell pattern.
+fn use_compiler_without(fixture: &Fixture, dropped: &str) {
+    let wrapper = fixture.script(
+        "wrapper",
+        &format!(
+            "for argument do\n  shift\n  case \"$argument\" in\n    {dropped}) ;;\n    *) set -- \"$@\" \"$argument\" ;;\n  esac\ndone\nexec {} \"$@\"\n",
+            shell_word(&common::compiler())
+        ),
+    );
+    fixture.use_compiler(&wrapper);
+}
+
 #[test]
 fn a_compiler_that_drops_the_instrumentation_never_yields_a_clean_result() {
     if !require("clang-sanitizers", common::sanitizers()) {
         return;
     }
+    const SANITIZERS: &str = "-fsanitize*|-fno-sanitize*";
+    if cfg!(target_os = "linux") {
+        // On Linux the build asks the linker for an alias of the runtime's
+        // `signal`. Without a runtime nothing links, which is no clean
+        // result either.
+        let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+        use_compiler_without(&fixture, SANITIZERS);
+        let report = fixture.check();
+        assert!(!built(&report) && cases(&report).is_empty());
+        assert_eq!(report.outcome, Outcome::Incomplete);
+    }
     let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
     // Builds everything it is asked to build, without any sanitizer.
-    let wrapper = fixture.script(
-        "wrapper",
-        &format!(
-            "for argument do\n  shift\n  case \"$argument\" in\n    -fsanitize*|-fno-sanitize*) ;;\n    *) set -- \"$@\" \"$argument\" ;;\n  esac\ndone\nexec {} \"$@\"\n",
-            shell_word(&common::compiler())
-        ),
-    );
-    fixture.use_compiler(&wrapper);
+    use_compiler_without(&fixture, &format!("{SANITIZERS}|-Wl,--defsym=*"));
     let report = fixture.check();
     assert!(built(&report), "{}", build_stderr(&fixture, &report));
     let run = profile(&report);

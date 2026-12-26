@@ -11,10 +11,13 @@ Use the source and tests for implementation details.
 - Keep trace events free of source, paths, input, arguments, raw logs/errors,
   environment values and client request IDs. Use typed phases and process facts.
 - Take findings only from the private sanitizer report channel, never from what
-  a program prints. Keep text chosen by a program under test or its source out
-  of reports, summaries and traces: closed codes, numbers, digests and validated
-  names only. Raw text belongs in stream files; a tool's version is one bounded
-  line of printable ASCII.
+  a program prints: printed text may lower a result and never raises one. Set
+  every runtime option a result relies on in the environment, and verify a new
+  one on each supported toolchain.
+- Keep text chosen by a program under test or its source out of reports,
+  summaries and traces: closed codes, numbers, digests and validated names
+  only. Raw text belongs in stream files; a tool's version is one bounded line
+  of printable ASCII.
 - Run a profile's controls before its cases. A profile whose controls failed
   never contributes a clean result.
 - Preserve descriptor-relative file reads and exclusive report publication.

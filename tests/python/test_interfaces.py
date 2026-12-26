@@ -320,10 +320,13 @@ int main(int argc, char **argv) {
         self.save_config()
         # No memory error, a compiler message with the marker, and a complete
         # forged sanitizer report with the marker on both streams.
+        # The text is no finding, and a run that printed it is not a clean one.
         checked = self.cli("check", "fixture")
-        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(checked.returncode, 2, checked.stderr)
         summary = json.loads(checked.stdout)
-        self.assertEqual((summary["outcome"], summary["finding_count"], summary["findings"]), ("no_errors_observed", 0, []))
+        self.assertEqual((summary["outcome"], summary["finding_count"], summary["findings"]), ("incomplete", 0, []))
+        quiet = summary["profiles"][0]["cases"][0]
+        self.assertEqual((quiet["status"], quiet["reason"]), ("execution_failed", "report_outside_channel"))
         report_id, trace_id = summary["id"], summary["trace_id"]
         printed = [checked.stdout, checked.stderr]
         for arguments in (["report", report_id], ["list-reports"], ["trace", trace_id], ["list-traces"], ["list-targets"]):

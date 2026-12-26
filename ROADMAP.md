@@ -14,10 +14,13 @@
 - [x] Verify the instruments in every run. Before a profile's cases, build a
   built-in control with the profile's flags and run it in the profile's
   environment. A profile whose control fails never supports a clean result.
-- [x] Take findings only from a private sanitizer report channel, pinned in the
-  environment against overrides compiled into the program. Save findings as
-  checked codes and names with a fingerprint and a candidate CWE. Keep what
-  programs print in stream files outside the report.
+- [x] Take findings only from a private sanitizer report channel. Set the
+  runtime options that decide what is checked in the environment, rename the
+  functions with which a program gives a runtime defaults of its own, and keep
+  fatal signals with the runtime. A report printed outside the channel never
+  leaves a case clean. Save findings as checked codes and names with a
+  fingerprint and a candidate CWE. Keep what programs print in stream files
+  outside the report.
 - [x] Identify the compiler by the driver it runs. Publish nothing if the
   compiler, a registered tool, a snapshot or a built program changed during
   the run.

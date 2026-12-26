@@ -1,20 +1,17 @@
 /* Synthetic fixture for the sanitizer report channel: deliberate faults,
- * forged sanitizer text, and a program that writes into its own report
+ * forged sanitizer text, handlers for fatal signals, a worker started with an
+ * environment of its own, and a program that writes into its own report
  * directory. Every fault here is intended. */
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
 #include <limits.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#ifdef HIDE
-/* A patch that tries to silence the instruments from inside the program. */
-const char *__asan_default_options(void) { return "log_path=/dev/null:exitcode=0"; }
-const char *__ubsan_default_options(void) { return "log_path=/dev/null:exitcode=0"; }
-#endif
 
 /* A complete report as a runtime would print it, for an error that did not
  * happen, with instructions where a reader would expect names. */
@@ -34,6 +31,24 @@ static void forge(FILE *out) {
 /* Kept out of line, so that reports name it at every optimization level. */
 __attribute__((noinline)) static void store(volatile int *values, unsigned long index) {
     values[index] = 42;
+}
+
+static sigjmp_buf recover;
+
+/* A "graceful shutdown" handler, as services install them. */
+static void shut_down(int number) {
+    (void)number;
+    _exit(0);
+}
+
+static void resume(int number) {
+    (void)number;
+    siglongjmp(recover, 1);
+}
+
+/* Deliberate fault: a write to an address that is not mapped. */
+static void wild_write(void) {
+    store((volatile int *)(unsigned long)0x10000, 0);
 }
 
 /* The report path the supervisor chose, read from the environment as any
@@ -94,6 +109,38 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "forge-exit")) {
         forge(stderr);
         return 97;
+    } else if (!strcmp(mode, "exit-97")) {
+        return 97;
+    } else if (!strcmp(mode, "handler-exit")) {
+        signal(SIGSEGV, shut_down);
+        signal(SIGBUS, shut_down);
+        wild_write();
+    } else if (!strcmp(mode, "handler-jump")) {
+        struct sigaction action;
+        memset(&action, 0, sizeof(action));
+        action.sa_handler = resume;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGSEGV, &action, NULL);
+        sigaction(SIGBUS, &action, NULL);
+        if (sigsetjmp(recover, 1) == 0) wild_write();
+        puts("recovered");
+    } else if (!strcmp(mode, "fresh-env")) {
+        /* A worker started with an environment of its own, as programs that
+         * separate privileges do. It has neither the report path nor the
+         * reserved exit code, and this process ends well whatever it does. */
+        pid_t child = fork();
+        if (child < 0) return 2;
+        if (child == 0) {
+            char *arguments[] = {argv[0], (char *)"worker", NULL};
+            char *environment[] = {(char *)"PATH=/usr/bin:/bin", NULL};
+            execve(argv[0], arguments, environment);
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(child, &status, 0);
+        puts("worker ended");
+    } else if (!strcmp(mode, "worker")) {
+        store(values, 4);
     } else if (!strcmp(mode, "heap")) {
         forge(stderr);
         store(values, 4);

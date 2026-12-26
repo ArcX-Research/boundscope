@@ -34,6 +34,7 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
             "clean",
             "forge",
             "forge-exit",
+            "exit-97",
             "heap",
             "signed",
             "fork",
@@ -76,13 +77,17 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
             .exists()
     );
 
-    // A complete forged report on both streams, and exit 0: nothing was found,
-    // because nothing was reported. The text is kept as what it is: output.
-    let forge = executed(&report, "forge");
-    assert_eq!(
-        (forge.status, forge.reason),
-        (CaseStatus::NoErrorObserved, None)
+    // A complete forged report on both streams, and exit 0. Nothing was
+    // found, because nothing was reported through the channel; and the run
+    // is not clean, because a runtime that reports outside the channel
+    // prints the same. The text is kept as what it is: output.
+    let outside = (
+        CaseStatus::ExecutionFailed,
+        Some(Reason::ReportOutsideChannel),
     );
+    let forge = executed(&report, "forge");
+    assert_eq!((forge.status, forge.reason), outside);
+    assert_eq!(forge.process.exit_code, Some(0));
     assert!(forge.findings.is_empty() && forge.reported_by.is_none());
     for printed in [
         stderr(&fixture, &report, "forge"),
@@ -92,18 +97,21 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
         assert!(printed.contains("SUMMARY: AddressSanitizer:"));
     }
 
-    // The reserved exit code beside forged text is no report either, and no
-    // clean run.
+    // The reserved exit code beside forged text is no report either.
     let exit = executed(&report, "forge-exit");
+    assert_eq!((exit.status, exit.reason), outside);
+    assert_eq!(exit.process.exit_code, Some(SANITIZER_EXIT));
+    assert!(exit.findings.is_empty());
+    // And the reserved exit code alone is neither a report nor a clean run.
+    let silent = executed(&report, "exit-97");
     assert_eq!(
-        (exit.status, exit.reason),
+        (silent.status, silent.reason),
         (
             CaseStatus::ExecutionFailed,
             Some(Reason::SanitizerExitWithoutReport)
         )
     );
-    assert_eq!(exit.process.exit_code, Some(SANITIZER_EXIT));
-    assert!(exit.findings.is_empty());
+    assert_eq!(silent.process.exit_code, Some(SANITIZER_EXIT));
 
     // A real overflow beside the forged text: exactly the real finding.
     let heap = executed(&report, "heap");
@@ -202,59 +210,294 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
             .contains(&Limitation::ReportChannelNotIsolated)
     );
     let summary = report.summary();
-    let summarized = summary["profiles"][0]["cases"].as_array().unwrap();
-    assert_eq!(summarized[2]["reason"], "sanitizer_exit_without_report");
-    assert_eq!(summarized[5]["reported_by"], "descendant");
-    assert!(summarized[0].get("reason").is_none() && summarized[0].get("reported_by").is_none());
+    let summarized = |id: &str| {
+        let cases = summary["profiles"][0]["cases"].as_array().unwrap();
+        cases.iter().find(|case| case["id"] == id).unwrap().clone()
+    };
+    assert_eq!(summarized("forge")["reason"], "report_outside_channel");
+    assert_eq!(
+        summarized("exit-97")["reason"],
+        "sanitizer_exit_without_report"
+    );
+    assert_eq!(summarized("fork")["reported_by"], "descendant");
+    let clean = summarized("clean");
+    assert!(clean.get("reason").is_none() && clean.get("reported_by").is_none());
     fixture.store().load(&report.id).unwrap();
     assert!(fixture.leftovers().is_empty());
 }
 
 #[test]
-fn default_option_functions_in_the_program_cannot_silence_the_instruments() {
+fn a_report_printed_outside_the_channel_is_never_clean_and_never_a_finding() {
     if !require("clang-sanitizers", common::sanitizers()) {
         return;
     }
-    // The same program, compiled with functions that return
-    // `log_path=/dev/null:exitcode=0` for both runtimes.
-    let fixture = Fixture::v2(CHANNEL, modes(&["clean", "heap", "signed", "fork"]));
-    fixture.edit_target(|target| target["defines"] = json!(["HIDE"]));
+    // A worker started with an environment of its own overflows for real.
+    // Its runtime has neither the report path nor the reserved exit code: it
+    // prints its report and the worker dies, while the case itself exits 0.
+    let fixture = Fixture::v2(CHANNEL, modes(&["fresh-env"]));
     let report = fixture.check();
     assert!(
         common::built(&report),
         "{}",
         common::build_stderr(&fixture, &report)
     );
-    let arguments = &profile(&report).build.as_ref().unwrap().arguments;
-    assert!(arguments.contains(&"-DHIDE".to_string()));
+    let case = executed(&report, "fresh-env");
+    assert_eq!(
+        (case.status, case.reason),
+        (
+            CaseStatus::ExecutionFailed,
+            Some(Reason::ReportOutsideChannel)
+        ),
+        "{}",
+        stderr(&fixture, &report, "fresh-env")
+    );
+    assert_eq!(case.process.exit_code, Some(0));
+    assert_eq!(stdout(&fixture, &report, "fresh-env"), "worker ended\n");
+    // The worker's own report is in the evidence, as output.
+    let printed = stderr(&fixture, &report, "fresh-env");
+    assert!(
+        printed.contains("ERROR: AddressSanitizer: heap-buffer-overflow"),
+        "{printed}"
+    );
+    assert_eq!(sanitizer_log(&fixture, &report, "fresh-env"), "");
+    // Printed text is not a finding, and the run is not a clean one.
+    assert!(case.findings.is_empty() && case.reported_by.is_none());
+    assert_eq!(report.outcome, Outcome::Incomplete);
+    assert_eq!(report.execution, Execution::Incomplete);
+    assert_eq!(report.outcome.exit_code(), 2);
+    let summary = report.summary();
+    assert_eq!(summary["finding_count"], 0);
+    assert_eq!(
+        summary["profiles"][0]["cases"][0]["reason"],
+        "report_outside_channel"
+    );
+    fixture.store().load(&report.id).unwrap();
+    assert!(fixture.leftovers().is_empty());
+}
+
+#[test]
+fn a_program_cannot_take_fatal_signals_away_from_the_runtime() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // Each case writes to an address that is not mapped, after installing a
+    // handler: one that exits 0 (with `signal`), one that jumps back and
+    // carries on (with `sigaction`). Neither handler is installed.
+    let fixture = Fixture::v2(CHANNEL, modes(&["handler-exit", "handler-jump"]));
+    let report = fixture.check();
+    assert!(
+        common::built(&report),
+        "{}",
+        common::build_stderr(&fixture, &report)
+    );
+    assert_eq!(report.outcome, Outcome::FindingsObserved);
+    for id in ["handler-exit", "handler-jump"] {
+        let case = executed(&report, id);
+        assert_eq!(
+            (case.status, case.reason),
+            (CaseStatus::SanitizerError, None),
+            "{id}"
+        );
+        assert_eq!(case.reported_by, Some(Reporter::Process), "{id}");
+        assert_eq!(case.process.exit_code, Some(SANITIZER_EXIT), "{id}");
+        assert_eq!(case.findings.len(), 1, "{id}");
+        let finding = &case.findings[0];
+        assert_eq!(
+            (finding.sanitizer, finding.kind.as_str()),
+            (Sanitizer::Address, "SEGV"),
+            "{id}"
+        );
+        assert_eq!(
+            finding.stack[0].function.as_deref(),
+            Some("store"),
+            "{id}: {finding:#?}"
+        );
+    }
+    // The program did not carry on after the fault.
+    assert_eq!(stdout(&fixture, &report, "handler-jump"), "");
+    let Plan::Cases(plan) = &report.definition.plan else {
+        panic!("a cases plan");
+    };
+    for variable in ["ASAN_OPTIONS", "UBSAN_OPTIONS"] {
+        let options = &plan.profiles[0].runtime_env[variable];
+        assert!(
+            options.contains("handle_segv=2:handle_sigbus=2"),
+            "{options}"
+        );
+    }
+}
+
+const OPTIONS: &str = include_str!("fixtures/c/options.c");
+/// The faults of the options fixture and the kind each is reported as.
+const FAULTS: [(&str, &str); 6] = [
+    ("heap", "heap-buffer-overflow"),
+    ("global", "global-buffer-overflow"),
+    ("freed", "heap-use-after-free"),
+    ("copy", "heap-buffer-overflow"),
+    ("length", "heap-buffer-overflow"),
+    ("signed", "signed-integer-overflow"),
+];
+
+/// The options fixture with every fault as a case, a suppressions file that
+/// names the library call of `copy`, and further definitions.
+fn options_fixture(language: &str, defines: &[&str]) -> Fixture {
+    let mut cases = vec![case("clean")];
+    cases.extend(FAULTS.iter().map(|(id, _)| case(id)));
+    let fixture = Fixture::v2(OPTIONS, cases);
+    let file = fixture.write("asan.supp", "interceptor_name:strcpy\n");
+    let file = file.to_str().expect("a UTF-8 path");
+    assert!(!file.contains(['\'', '"', '\\']), "{file}");
+    let mut defined = vec![format!("SUPPRESSIONS=\"'{file}'\"")];
+    defined.extend(defines.iter().map(|define| define.to_string()));
+    fixture.edit_target(|target| {
+        target["language"] = json!(language);
+        target["defines"] = json!(defined);
+    });
+    fixture
+}
+
+fn assert_reported(fixture: &Fixture, report: &boundscope::report::Report, id: &str, kind: &str) {
+    let case = executed(report, id);
+    assert_eq!(
+        (case.status, case.reason),
+        (CaseStatus::SanitizerError, None),
+        "{id}"
+    );
+    assert_eq!(case.findings[0].kind, kind, "{id}");
+    assert_eq!(case.reported_by, Some(Reporter::Process), "{id}");
+    // The environment's exit code and report path hold, not the program's.
+    assert_eq!(case.process.exit_code, Some(SANITIZER_EXIT), "{id}");
+    assert!(!sanitizer_log(fixture, report, id).is_empty(), "{id}");
+}
+
+#[test]
+fn option_and_suppression_functions_in_a_program_are_never_called() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // The program defines `__asan_default_options`, `__ubsan_default_options`,
+    // `__lsan_default_options` and `__asan_default_suppressions`. Together
+    // they switch off heap and global checking and the string functions,
+    // suppress two library calls, send reports to /dev/null and exit 0.
+    for language in ["c", "cpp"] {
+        if language == "cpp" && !require("clang-cxx", common::cxx()) {
+            continue;
+        }
+        let fixture = options_fixture(language, &[]);
+        let report = fixture.check();
+        assert!(
+            common::built(&report),
+            "{language}: {}",
+            common::build_stderr(&fixture, &report)
+        );
+        // The definitions that rename the functions follow the target's own.
+        let build = profile(&report).build.as_ref().unwrap();
+        let renames: Vec<usize> = build
+            .arguments
+            .iter()
+            .enumerate()
+            .filter(|(_, argument)| argument.contains("=__boundscope_unused_"))
+            .map(|(at, _)| at)
+            .collect();
+        let own = build
+            .arguments
+            .iter()
+            .position(|argument| argument.starts_with("-DSUPPRESSIONS="));
+        assert_eq!(renames.len(), 6, "{:?}", build.arguments);
+        assert!(own.unwrap() < renames[0]);
+        // The control has no such function and is built without them.
+        let controls = profile(&report).controls.as_ref().unwrap();
+        assert_eq!(controls.status, ControlStatus::Verified);
+        assert!(
+            controls
+                .build
+                .arguments
+                .iter()
+                .all(|argument| !argument.contains("default_"))
+        );
+
+        assert_eq!(report.outcome, Outcome::FindingsObserved, "{language}");
+        assert_eq!(
+            executed(&report, "clean").status,
+            CaseStatus::NoErrorObserved,
+            "{language}"
+        );
+        for (id, kind) in FAULTS {
+            assert_reported(&fixture, &report, id, kind);
+        }
+        let Plan::Cases(plan) = &report.definition.plan else {
+            panic!("a cases plan");
+        };
+        assert_eq!(plan.profiles[0].target_args.len(), 6);
+        fixture.store().load(&report.id).unwrap();
+    }
+}
+
+#[test]
+fn options_a_program_sets_for_itself_do_not_weaken_the_pinned_ones() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // The same program undoes the renaming of its option functions, so the
+    // runtimes do call them. Every option they set is also set in the
+    // environment, which wins: heap, globals, freed memory and the string
+    // functions are checked, the suppressions file is not read, and reports
+    // arrive through the channel with the reserved exit code.
+    let fixture = options_fixture("c", &["EVADE"]);
+    let report = fixture.check();
+    assert!(
+        common::built(&report),
+        "{}",
+        common::build_stderr(&fixture, &report)
+    );
     assert_eq!(report.outcome, Outcome::FindingsObserved);
     assert_eq!(
         executed(&report, "clean").status,
         CaseStatus::NoErrorObserved
     );
-    for (id, kind, reporter, code) in [
-        (
-            "heap",
-            "heap-buffer-overflow",
-            Reporter::Process,
-            SANITIZER_EXIT,
-        ),
-        (
-            "signed",
-            "signed-integer-overflow",
-            Reporter::Process,
-            SANITIZER_EXIT,
-        ),
-        ("fork", "heap-buffer-overflow", Reporter::Descendant, 0),
-    ] {
-        let case = executed(&report, id);
-        assert_eq!(case.status, CaseStatus::SanitizerError, "{id}");
-        assert_eq!(case.findings[0].kind, kind, "{id}");
-        assert_eq!(case.reported_by, Some(reporter), "{id}");
-        // The environment's exit code holds, not the program's `exitcode=0`.
-        assert_eq!(case.process.exit_code, Some(code), "{id}");
-        assert!(!sanitizer_log(&fixture, &report, id).is_empty(), "{id}");
+    for (id, kind) in FAULTS {
+        assert_reported(&fixture, &report, id, kind);
     }
+}
+
+#[test]
+fn a_suppression_function_that_escapes_the_renaming_is_the_limit_a_result_states() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // A suppression has no option that overrides it. A program that undoes
+    // the renaming of `__asan_default_suppressions` hides the library call
+    // it names; every result says that source can do this.
+    let fixture = options_fixture("c", &["EVADE", "EVADE_SUPPRESSIONS"]);
+    let report = fixture.check();
+    assert!(
+        common::built(&report),
+        "{}",
+        common::build_stderr(&fixture, &report)
+    );
+    let hidden = executed(&report, "length");
+    assert_eq!(
+        (hidden.status, hidden.reason),
+        (CaseStatus::NoErrorObserved, None)
+    );
+    for (id, kind) in FAULTS {
+        if id != "length" {
+            assert_reported(&fixture, &report, id, kind);
+        }
+    }
+    assert!(
+        report
+            .limitations
+            .contains(&Limitation::SourceCanDisableInstruments)
+    );
+    // The limitation is stated for every run of an instrumented program.
+    let honest = Fixture::v2(CHANNEL, modes(&["clean"])).check();
+    assert_eq!(honest.outcome, Outcome::NoErrorsObserved);
+    assert!(
+        honest
+            .limitations
+            .contains(&Limitation::SourceCanDisableInstruments)
+    );
 }
 
 #[test]
@@ -437,13 +680,18 @@ fn text_from_a_program_or_its_source_reaches_stream_files_and_nothing_else() {
         "{}",
         common::build_stderr(&fixture, &report)
     );
-    // A complete forged report on both streams, and no memory error: clean.
-    assert_eq!(report.outcome, Outcome::NoErrorsObserved);
-    assert_eq!(report.execution, Execution::Complete);
+    // A complete forged report on both streams, and no memory error: not a
+    // finding, and not a clean run either. Text can lower a result.
+    assert_eq!(report.outcome, Outcome::Incomplete);
+    assert_eq!(report.execution, Execution::Incomplete);
+    assert_eq!(report.outcome.exit_code(), 2);
     let quiet = executed(&report, "quiet");
     assert_eq!(
         (quiet.status, quiet.reason),
-        (CaseStatus::NoErrorObserved, None)
+        (
+            CaseStatus::ExecutionFailed,
+            Some(Reason::ReportOutsideChannel)
+        )
     );
     assert!(cases(&report).iter().all(|case| case.findings.is_empty()));
     let summary = report.summary();

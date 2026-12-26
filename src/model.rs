@@ -200,6 +200,13 @@ pub enum Limitation {
     /// program written to deceive can forge, alter or remove a report there.
     /// Only isolation changes that.
     ReportChannelNotIsolated,
+    /// The source under test can exempt itself from an instrument: with an
+    /// attribute that leaves a function unchecked, with a call into the
+    /// sanitizer interface, with an option or suppression function defined
+    /// so that the build does not rename it, or with a handler for a fatal
+    /// signal installed through an interface the runtime does not watch.
+    /// The source is not searched for any of these.
+    SourceCanDisableInstruments,
 }
 
 #[cfg(test)]
@@ -221,6 +228,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Limitation::ReportChannelNotIsolated).unwrap(),
             serde_json::json!({"code": "report_channel_not_isolated"})
+        );
+        assert_eq!(
+            serde_json::to_value(Limitation::SourceCanDisableInstruments).unwrap(),
+            serde_json::json!({"code": "source_can_disable_instruments"})
         );
         for unknown in [
             serde_json::json!({"code": "all_clear"}),
