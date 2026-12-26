@@ -6,14 +6,42 @@ use std::{
     io::{self, Read},
     os::{
         fd::AsRawFd,
+        unix::net::UnixStream,
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+
+/// Install cancellation for an executing CLI or MCP host. Process-wide
+/// settings belong to these binaries, not to shared library callers.
+pub fn install_supervisor(cancel: Arc<AtomicBool>) -> Result<()> {
+    // A container entrypoint may never reap an orphaned symbolizer. Let
+    // this dedicated host adopt it, so the per-group wait can reap it.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl acts on this host process and takes integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong, 0, 0, 0) } != 0 {
+        return Err("cannot supervise orphaned helper processes".into());
+    }
+    ctrlc::set_handler(move || cancel.store(true, Ordering::Release))
+        .map_err(|_| "cannot install cancellation handler")?;
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: the first call writes the installed SIGINT action to our own
+    // storage. Only on success is that action passed to the second call.
+    // Both signals use ctrlc's process-lifetime cancellation handler.
+    if unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), action.as_mut_ptr()) } != 0
+        || unsafe { libc::sigaction(libc::SIGQUIT, action.as_ptr(), std::ptr::null_mut()) } != 0
+    {
+        return Err("cannot install SIGQUIT cancellation handler".into());
+    }
+    Ok(())
+}
 
 /// Why the supervisor stopped watching a process. `Exited` means the process
 /// ended by itself (normally or by a signal); every other value means the
@@ -26,6 +54,7 @@ pub enum Termination {
     TimedOut,
     OutputLimit,
     DescendantsTerminated,
+    DescendantsEscaped,
     OutputIncomplete,
     SupervisorError,
 }
@@ -38,6 +67,7 @@ impl Termination {
             Self::TimedOut => "timed_out",
             Self::OutputLimit => "output_limit",
             Self::DescendantsTerminated => "descendants_terminated",
+            Self::DescendantsEscaped => "descendants_escaped",
             Self::OutputIncomplete => "output_incomplete",
             Self::SupervisorError => "supervisor_error",
         }
@@ -80,21 +110,106 @@ pub struct Finished {
 
 struct ChildGroup {
     child: Child,
+    liveness: UnixStream,
     cleaned: bool,
 }
 
 impl ChildGroup {
-    fn has_members(&self) -> bool {
-        let pid = self.child.id();
-        if pid <= 1 || pid > i32::MAX as u32 {
-            return false;
+    fn spawn(mut command: Command) -> io::Result<Self> {
+        // A helper can change groups and redirect all of stdio. Unless it
+        // closes this separate descriptor too, its lifetime remains visible.
+        let (liveness, inherited) = UnixStream::pair()?;
+        liveness.set_nonblocking(true)?;
+        if inherited.as_raw_fd() <= 2 {
+            return Err(io::Error::other("missing standard descriptor"));
         }
-        let group = -(pid as i32);
+        // SAFETY: the closure owns the socket until exec. This hook runs
+        // after protect_descriptors and only clears FD_CLOEXEC on the child's
+        // copy. fcntl takes integer arguments and is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        // Dropping command releases the parent's copy of the inherited end.
+        Ok(Self {
+            child: command.spawn()?,
+            liveness,
+            cleaned: false,
+        })
+    }
+
+    fn liveness_closed(&mut self) -> Result<bool> {
+        // Only EOF establishes closure. This channel carries no data and
+        // cannot create findings or turn a failure into a clean observation.
+        match self.liveness.read(&mut [0]) {
+            Ok(0) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(false)
+            }
+            _ => Err("could not verify descendant completion".into()),
+        }
+    }
+
+    // Observe termination without releasing the PID. Until the final reap,
+    // the group number cannot be reused by an unrelated invocation.
+    fn leader_exited(&mut self) -> Result<bool> {
+        // SAFETY: zero is a valid empty siginfo_t. WNOHANG may leave its
+        // fields untouched. The syscall writes only to this stack object,
+        // selecting our own child and explicitly leaving it waitable.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let child = self.child.id();
+        // SAFETY: info is live and writable, and child belongs to this guard.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child as libc::id_t,
+                &mut info,
+                libc::WNOHANG | libc::WNOWAIT | libc::WEXITED,
+            )
+        };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::EINTR) => Ok(false),
+                Some(libc::ECHILD) => {
+                    // Another reaper may have released the PID.
+                    self.cleaned = true;
+                    Err("lost supervision of direct child".into())
+                }
+                _ => Err("could not observe direct child".into()),
+            };
+        }
+        // SAFETY: WEXITED selects only the child status variant of siginfo.
+        // The initial zero also covers the no-status WNOHANG case.
+        Ok(unsafe { info.si_pid() } == child as libc::pid_t)
+    }
+
+    fn reap(&mut self) -> Result<ExitStatus> {
+        // From this point Drop may never signal this numeric PID or group.
+        self.cleaned = true;
+        self.child
+            .try_wait()
+            .map_err(|_| "child reap failed")?
+            .ok_or_else(|| "child exit could not be confirmed".into())
+    }
+
+    fn has_members(&self) -> Result<bool> {
         // PID 1 and subreapers adopt orphaned symbolizers. A zombie still
         // counts as a group member on Linux. Bound each batch so we keep
         // polling cancellation and the deadline even with many descendants.
         #[cfg(target_os = "linux")]
         for _ in 0..1024 {
+            let group = self.group_id()?;
             // SAFETY: only called after try_wait reaped the leader. A group
             // less than -1 selects only our own children in this invocation's
             // group. A null status pointer discards the unused exit status.
@@ -102,31 +217,162 @@ impl ChildGroup {
                 break;
             }
         }
-        // SAFETY: group is the negated process group ID of our child.
-        // Signal 0 only queries existence.
-        unsafe { libc::kill(group, 0) == 0 }
+        // macOS returns EPERM for a group with only zombies. It still
+        // exists, so wait within the budget instead of declaring it empty.
+        match self.signal_group(0) {
+            Err(libc::EPERM) => Ok(true),
+            Err(_) => Err("could not inspect the supervised process group".into()),
+            Ok(present) => Ok(present),
+        }
     }
 
-    fn kill_group(&mut self) -> bool {
-        if self.cleaned {
-            return false;
-        }
-        self.cleaned = true;
-        // Each child starts a new process group whose ID is its PID. Never signal
-        // the supervisor's own group. Killing the group also closes inherited pipes.
+    fn group_id(&self) -> Result<i32> {
         let pid = self.child.id();
-        if pid > 1 && pid <= i32::MAX as u32 {
-            return unsafe { libc::kill(-(pid as i32), libc::SIGKILL) == 0 };
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return Err("invalid child process group".into());
         }
-        false
+        Ok(-(pid as i32))
+    }
+
+    fn signal_group(&self, signal: i32) -> std::result::Result<bool, i32> {
+        let group = self.group_id().map_err(|_| libc::EINVAL)?;
+        // SAFETY: group is the negated ID of the group started for this
+        // invocation, never -1 or 0. Signal 0 only queries existence.
+        if unsafe { libc::kill(group, signal) } == 0 {
+            Ok(true)
+        } else {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => Ok(false),
+                code => Err(code.unwrap_or(libc::EIO)),
+            }
+        }
+    }
+
+    fn kill_group(&mut self) -> Result<bool> {
+        self.cleaned = true;
+        self.signal_group(libc::SIGKILL)
+            .map_err(|_| "could not signal the supervised process group".into())
+    }
+
+    fn stop(&mut self) -> Result<ExitStatus> {
+        // A leader can leave its own group. Always signal both, even when
+        // one signal fails. Child::kill will not signal a reaped child.
+        let group = self.kill_group();
+        let leader = self.child.kill();
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
+                group?;
+                if let Err(error) = leader {
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err("could not stop the supervised process".into());
+                    }
+                }
+                return Ok(status);
+            }
+            if Instant::now() >= until {
+                return Err(
+                    "could not reap the supervised process before the cleanup deadline".into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl Drop for ChildGroup {
     fn drop(&mut self) {
-        self.kill_group();
-        let _ = self.child.wait();
+        if !self.cleaned {
+            let _ = self.stop();
+        }
     }
+}
+
+// Mark inherited descriptors in the child. Closing them immediately could
+// break the internal pipe Rust uses to return an exec failure. The parent
+// (including other callers of the engine) keeps its original descriptor flags.
+#[cfg(target_os = "linux")]
+fn protect_descriptors(command: &mut Command) -> Result<()> {
+    let parent = std::process::id();
+    // SAFETY: between fork and exec we only use raw syscalls with integer
+    // arguments on this child, getppid and errno. A kernel without
+    // CLOSE_RANGE_CLOEXEC must fail before executing the tool.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // Close the race with the supervisor dying before prctl.
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn protect_descriptors(command: &mut Command) -> Result<()> {
+    // The soft descriptor limit can be lowered below an inherited descriptor.
+    // Use the kernel's per-process limit rather than the current soft limit.
+    let mut mib = [libc::CTL_KERN, libc::KERN_MAXFILESPERPROC];
+    let mut limit = 0i32;
+    let mut size = size_of_val(&limit);
+    // SAFETY: mib has two initialized elements, limit owns size writable bytes,
+    // and the null new-value pointer makes this a read-only sysctl.
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&raw mut limit).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || size != size_of_val(&limit) || !(3..=1_048_576).contains(&limit) {
+        return Err("cannot establish a bounded descriptor range".into());
+    }
+    // SAFETY: after fork only fcntl and errno are needed. The loop is
+    // bounded. F_SETFD operates on the child's descriptors and takes an
+    // integer flag. Slots with no open descriptor return EBADF.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in 3..limit {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn protect_descriptors(_: &mut Command) -> Result<()> {
+    Err("cannot protect inherited descriptors on this platform".into())
 }
 
 fn nonblocking(fd: i32) -> Result<()> {
@@ -171,7 +417,7 @@ pub struct Invocation<'a> {
     pub program: &'a Path,
     pub args: &'a [String],
     pub cwd: &'a Path,
-    pub stdin: Option<&'a Path>,
+    pub stdin: Option<File>,
     /// The complete environment of the child, apart from HOME and TMPDIR,
     /// which always point inside `cwd`. Nothing is inherited.
     pub env: &'a BTreeMap<String, String>,
@@ -228,19 +474,16 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
         .env("HOME", invocation.cwd.join("home"))
         .env("TMPDIR", invocation.cwd.join("tmp"))
         .stdin(match invocation.stdin {
-            Some(path) => Stdio::from(File::open(path).map_err(|e| e.to_string())?),
+            Some(input) => Stdio::from(input),
             None => Stdio::null(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    protect_descriptors(&mut command)?;
     invocation.isolation.apply(&mut command)?;
-    let mut group = ChildGroup {
-        cleaned: false,
-        child: command
-            .spawn()
-            .map_err(|e| format!("starting {}: {e}", invocation.program.display()))?,
-    };
+    let mut group = ChildGroup::spawn(command)
+        .map_err(|e| format!("starting {}: {e}", invocation.program.display()))?;
     let mut stdout_pipe = group.child.stdout.take().ok_or("stdout pipe missing")?;
     let mut stderr_pipe = group.child.stderr.take().ok_or("stderr pipe missing")?;
     nonblocking(stdout_pipe.as_raw_fd())?;
@@ -274,16 +517,15 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
             termination = Termination::TimedOut;
         }
         if termination != Termination::Exited {
-            group.kill_group();
-            status = group.child.wait().map_err(|e| e.to_string())?;
+            status = group.stop()?;
             break;
         }
-        if let Some(exit) = group.child.try_wait().map_err(|e| e.to_string())? {
-            status = exit;
-            // Sanitizer symbolizers can exit just after the instrumented process.
-            // Allow a bounded drain/reap interval, without extending its deadline.
-            let until = (Instant::now() + Duration::from_millis(200))
-                .min(start + Duration::from_millis(invocation.timeout_ms));
+        if group.leader_exited()? {
+            // Hold the leader until all decisions that may require a signal
+            // have been made. A zombie leader can itself count as a member,
+            // so membership checks belong after the last possible signal.
+            let deadline = start + Duration::from_millis(invocation.timeout_ms);
+            let until = (Instant::now() + Duration::from_millis(200)).min(deadline);
             loop {
                 let out_done = drain(
                     &mut stdout_pipe,
@@ -299,29 +541,65 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
                     invocation.output_bytes,
                     &mut truncated,
                 )?;
-                if truncated {
-                    termination = Termination::OutputLimit;
-                    group.kill_group();
-                    break;
-                }
+                let closed = group.liveness_closed()?;
+                let now = Instant::now();
                 if cancelled.load(Ordering::Acquire) {
                     termination = Termination::Cancelled;
-                    group.kill_group();
+                } else if truncated {
+                    termination = Termination::OutputLimit;
+                } else if now >= deadline {
+                    termination = Termination::TimedOut;
+                } else if closed && out_done && err_done {
                     break;
+                } else if now >= until {
+                    termination = if closed {
+                        Termination::OutputIncomplete
+                    } else {
+                        Termination::DescendantsTerminated
+                    };
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                if out_done && err_done && !group.has_members() {
-                    group.cleaned = true;
-                    break;
-                }
-                if Instant::now() >= until {
-                    if group.kill_group() {
-                        termination = Termination::DescendantsTerminated;
-                    } else if !out_done || !err_done {
-                        termination = Termination::OutputIncomplete;
+                // EPERM is possible with only the unreaped leader left
+                // in the group on macOS. If the lifetime channel is still
+                // open we cannot establish termination of the helper.
+                if group.kill_group().is_err() {
+                    if !closed && termination == Termination::DescendantsTerminated {
+                        termination = Termination::DescendantsEscaped;
+                    } else {
+                        termination = Termination::SupervisorError;
                     }
-                    break;
                 }
-                thread::sleep(Duration::from_millis(5));
+                break;
+            }
+            status = group.reap()?;
+            if termination == Termination::Exited {
+                // A symbolizer can close its descriptors just before exit.
+                // Reap adopted members without ever sending another signal.
+                while group.has_members()? {
+                    if cancelled.load(Ordering::Acquire) {
+                        termination = Termination::Cancelled;
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        termination = Termination::DescendantsEscaped;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if termination == Termination::Exited && Instant::now() >= deadline {
+                    termination = Termination::TimedOut;
+                }
+            } else if termination == Termination::DescendantsTerminated {
+                let settle = Instant::now() + Duration::from_millis(100);
+                while !group.liveness_closed()? {
+                    if Instant::now() >= settle {
+                        termination = Termination::DescendantsEscaped;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
             break;
         }
@@ -329,6 +607,16 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
     }
     // Capture the tail after terminating a process, still within the same byte cap.
     if termination != Termination::Exited {
+        // On Linux an adopted helper killed along with its leader may
+        // take another scheduling turn to become waitable. Limit the
+        // cleanup time and collect only members of this invocation.
+        #[cfg(target_os = "linux")]
+        {
+            let until = Instant::now() + Duration::from_millis(200);
+            while group.has_members()? && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = drain(
             &mut stdout_pipe,
             &mut stdout,
@@ -364,5 +652,27 @@ impl ProcessResult {
         self.termination == Termination::Exited
             && self.exit_code == Some(0)
             && !self.output_truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observing_exit_leaves_the_leader_waitable_until_cleanup() {
+        let mut command = Command::new("/usr/bin/true");
+        command.process_group(0);
+        protect_descriptors(&mut command).unwrap();
+        let mut group = ChildGroup::spawn(command).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !group.leader_exited().unwrap() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(group.leader_exited().unwrap());
+        assert!(!group.cleaned);
+        assert!(group.reap().unwrap().success());
+        assert!(group.cleaned);
     }
 }

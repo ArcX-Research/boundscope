@@ -25,7 +25,6 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -164,11 +163,11 @@ impl Engine {
         let mut trace = Trace::start(&self.store, operation)?;
         // Held until the trace has its final record, so that another process
         // can tell a running execution from an abandoned one.
-        let lock = RunLock::acquire(&self.store, &trace.id);
+        let mut lock = RunLock::acquire(&self.store, &trace.id);
         let result = lock
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|_| self.run(request, cancel, started, &mut trace))
+            .as_mut()
+            .map_err(|error| error.clone())
+            .and_then(|lock| self.run(request, cancel, started, &mut trace, lock))
             .and_then(|report| {
                 trace.saved(&report.id)?;
                 Ok(report)
@@ -196,6 +195,7 @@ impl Engine {
         cancel: &AtomicBool,
         started: &mut dyn FnMut(&str) -> Result<()>,
         trace: &mut Trace,
+        lock: &mut RunLock,
     ) -> Result<Report> {
         // The trace is durable before a client can correlate it. Failure to
         // announce it aborts before compiling or executing registered code.
@@ -231,19 +231,15 @@ impl Engine {
             trace.phase(Phase::Isolation, None)?;
         }
         let isolation = Isolation::resolve(catalog.isolation)?;
-        let working = tempfile::Builder::new()
-            .prefix(".work-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(&self.store.root)
-            .map_err(|e| e.to_string())?;
-        private_dir(&working.path().join("home"))?;
-        private_dir(&working.path().join("tmp"))?;
+        let working = lock.workspace(&self.store)?;
+        private_dir(&working.join("home"))?;
+        private_dir(&working.join("tmp"))?;
         trace.phase(Phase::Toolchain, None)?;
         let toolchain = Toolchain::identify(
             &catalog.compiler,
             &catalog.tools,
             &checks::tools(operation, &target, &catalog),
-            working.path(),
+            &working,
             &isolation,
             cancel,
             trace,
@@ -291,7 +287,7 @@ impl Engine {
             );
         }
         let target = &definition.target;
-        let mut staging = Staging::create(&self.store)?;
+        let mut staging = Staging::create_in(&working, true)?;
         trace.phase(Phase::Snapshot, None)?;
         let mut source_lines = BTreeMap::new();
         for relative in target.sources.iter().chain(&target.headers) {
@@ -314,7 +310,7 @@ impl Engine {
             target,
             toolchain: &definition.toolchain,
             plan: &definition.plan,
-            working: working.path(),
+            working: &working,
             staging: &mut staging,
             source_lines: &source_lines,
             isolation: &isolation,

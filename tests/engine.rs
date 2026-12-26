@@ -614,7 +614,15 @@ fn cancellation_stops_active_processes_and_saves_incomplete_evidence() {
         let started = fs::read_dir(&fixture.store().root)
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .any(|entry| entry.path().join("asan-ubsan/logs/case-timeout").exists());
+            .filter_map(|entry| fs::read_dir(entry.path().join("asan-ubsan/logs")).ok())
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("case-timeout-")
+            });
         if started {
             thread::sleep(Duration::from_millis(100));
             break;
