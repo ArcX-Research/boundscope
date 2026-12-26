@@ -81,8 +81,10 @@ also checks Ubuntu and macOS. Consult the run for the exact revision under revie
 - [x] Check one stored report offline, optionally against a separately kept
   SHA-256 digest. Export fixed-case reports as SARIF 2.1.0 with source
   digests, stack frames, fingerprints, baseline references and execution status.
-- [ ] Sign evidence and check a full store against independently retained
-  checkpoints. Package input provenance and linked retest details for review.
+- [x] Sign an individual v2 report and its manifest offline. Verify the
+  signed statement against the report with an independently supplied key.
+- [ ] Check a full store against independently retained signed checkpoints.
+  Package input provenance and linked retest details for review.
 - [ ] Add a supported isolation backend for running less trusted test programs.
   Verify filesystem, network, process, and resource restrictions independently.
   The policy exists: `required` refuses to run without a backend, and `auto`
