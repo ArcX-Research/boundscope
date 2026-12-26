@@ -56,11 +56,11 @@ int main(int argc, char **argv) {
             }
             wait_forever();
         }
+        /* The cancellation tests need captured output as soon as the marker exists. */
+        if (printf("%ld\n", (long)child) < 0 || fflush(stdout)) return 9;
         FILE *marker = fopen("descendant.pid", "w");
         if (!marker) return 9;
         if (fprintf(marker, "%ld\n", (long)child) < 0 || fclose(marker) != 0) return 9;
-        printf("%ld\n", (long)child);
-        fflush(stdout);
         if (strcmp(argv[1], "child") != 0) return 0;
         wait_forever();
     }
