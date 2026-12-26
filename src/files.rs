@@ -62,6 +62,23 @@ impl Directory {
         self.open_relative(path, true).map(Self)
     }
 
+    /// Keep the verified open description for a child's standard input.
+    /// Every path component is resolved relative to this directory. A
+    /// substituted FIFO fails the regular-file check without waiting.
+    pub(crate) fn checked_input(&self, path: &Path, bytes: usize, sha256: &str) -> Result<File> {
+        use std::io::Seek;
+        let mut file = self.open_relative(path, false)?;
+        let data = read_file(
+            file.try_clone().map_err(|_| "cannot duplicate input")?,
+            bytes,
+        )?;
+        if data.len() != bytes || crate::digest(&data) != sha256 {
+            return Err("saved input changed before execution".into());
+        }
+        file.rewind().map_err(|_| "cannot rewind input")?;
+        Ok(file)
+    }
+
     pub fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         read_file(self.open_relative(path, false)?, limit)
     }
@@ -206,6 +223,30 @@ pub fn rename_new(source: &Path, destination: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn case_input_is_pinned_and_rejects_nonregular_or_changed_bytes() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Directory::open(scratch.path()).unwrap();
+        let input = Path::new("input");
+        let path = scratch.path().join(input);
+        let open = || dir.checked_input(input, 3, &crate::digest(b"abc"));
+        std::fs::write(&path, b"abc").unwrap();
+        let pinned = open().unwrap();
+        std::fs::rename(&path, scratch.path().join("original")).unwrap();
+        std::fs::write(&path, b"def").unwrap();
+        assert!(open().is_err());
+        assert_eq!(read_file(pinned, 3).unwrap(), b"abc");
+        std::fs::remove_file(&path).unwrap();
+        symlink("original", &path).unwrap();
+        assert!(open().is_err());
+        std::fs::remove_file(&path).unwrap();
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live C string in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(open().is_err());
+    }
 
     #[test]
     fn opened_directory_survives_rename_and_rejects_link_substitution() {

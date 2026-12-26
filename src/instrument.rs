@@ -853,7 +853,7 @@ pub struct Run<'a> {
     pub program: &'a Path,
     pub args: &'a [String],
     pub cwd: &'a Path,
-    pub stdin: Option<&'a Path>,
+    pub stdin: Option<std::fs::File>,
     /// Where this process's sanitizers report: a directory that does not
     /// exist yet, in the run's work area and outside `cwd`. Its parent must
     /// exist. It is created here, mode 0700, and nothing else may create it.

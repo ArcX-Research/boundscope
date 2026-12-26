@@ -238,7 +238,7 @@ reported and its correct run must stay quiet. If not, the profile is
 | `sanitizer_error` | A sanitizer reported. `reported_by` is `process`, `descendant` (a process the case started; the case itself may have exited 0) or `process_and_descendant`. |
 | `execution_failed` | The case ended by itself without a usable observation. `reason`: `nonzero_exit`, `signal`, `sanitizer_exit_without_report` (exit code 97 and no report), `unparsed_report`, `report_outside_channel` (the case printed the header of a sanitizer report; see [Important limits](#important-limits)). |
 | `sanitizer_log_incomplete` | The sanitizer reports could not be read within their limits. `reason`: `too_many_reports` (more than 16), `report_too_large`, `report_unreadable`, `unexpected_log_entry`. |
-| `timed_out`, `output_limit`, `descendants_terminated`, `output_incomplete`, `cancelled`, `supervisor_error` | The supervisor stopped the process, or could not observe all of it. |
+| `timed_out`, `output_limit`, `descendants_terminated`, `descendants_escaped`, `output_incomplete`, `cancelled`, `supervisor_error` | The supervisor stopped the process, or could not observe all of it. |
 
 A finding has a `sanitizer`, a `kind` from a fixed list (anything else is
 `unrecognized`), a candidate `cwe`, a `location`, a `stack`, and a
@@ -494,11 +494,29 @@ extension again when polling `tasks/get`. Another server process using the
 same store can read the status. Only the owner can handle `tasks/cancel`.
 Closing the owning process stops the work. A completed task can contain a
 tool error or incomplete check. Always inspect its result.
+Cancellation requests are best effort. Once execution ends, verification
+and publication can finish even if a cancellation is acknowledged.
 
 ## Important limits
 
 Run trusted code: programs use your account's permissions and are **not sandboxed**.
 A clean result covers only the tested inputs, not every possible memory error.
+
+Boundscope starts each process in a separate group. It signals the direct
+child and group on cancellation, timeout or excess output. A helper still holding
+the inherited lifetime descriptor after group shutdown, or a group still
+present after cleanup, produces an incomplete observation. Check
+`descendants_escaped` before retrying. A helper can survive if it leaves the group or
+closes its descriptors before the leader is reaped. After that point
+Boundscope never signals a potentially reused process ID. A helper that
+both leaves the group and closes inherited descriptors can go undetected. Linux CLI and MCP processes also request termination of their
+direct child on supervisor death. This does not cover grandchildren or
+abrupt supervisor death on macOS.
+
+Keep each store private. A writer attempts bounded cleanup of abandoned
+workspaces identified by stale run locks. Read-only commands leave them
+alone. If a cleanup warning appears, inspect the store before sharing it.
+Do not let other processes modify workspace contents during cleanup.
 
 Findings come only from the reports the sanitizers write to a private
 directory, never from what a program prints. Printed text can lower a result

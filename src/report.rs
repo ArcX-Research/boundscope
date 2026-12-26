@@ -284,10 +284,15 @@ pub struct Staging {
 impl Staging {
     /// A private directory inside the store, so publication is one rename.
     pub fn create(store: &Store) -> Result<Self> {
+        Self::create_in(&store.root, false)
+    }
+
+    pub(crate) fn create_in(parent: &Path, owned_by_workspace: bool) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix(".evidence-")
+            .disable_cleanup(owned_by_workspace)
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&store.root)
+            .tempdir_in(parent)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             directory,
@@ -468,9 +473,13 @@ impl Store {
     /// check, retest and the MCP server.
     pub fn create(path: &Path) -> Result<Self> {
         private_dir(path)?;
-        Ok(Self {
+        let store = Self {
             root: path.canonicalize().map_err(|e| e.to_string())?,
-        })
+        };
+        if crate::cleanup::sweep(&store).is_err() {
+            crate::cleanup::warn();
+        }
+        Ok(store)
     }
 
     /// Open a store that already exists and create nothing. Commands that
@@ -861,6 +870,7 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
 pub struct RunLock {
     /// Holds the lock; closing it releases the lock.
     _file: File,
+    workspace: Option<crate::cleanup::Workspace>,
     directory: Directory,
     name: CString,
 }
@@ -922,9 +932,24 @@ impl RunLock {
         unsafe { libc::unlinkat(directory.as_raw_fd(), pending.as_ptr(), 0) };
         result.map(|()| Self {
             _file: file,
+            workspace: None,
             directory,
             name,
         })
+    }
+
+    /// Link all temporary files, including unpublished evidence, to the run
+    /// lock for recovery if the supervisor dies before publication.
+    pub(crate) fn workspace(&mut self, store: &Store) -> Result<PathBuf> {
+        let id = self
+            .name
+            .to_str()
+            .ok()
+            .and_then(|name| name.strip_suffix(".lock"))
+            .ok_or("invalid run lock")?;
+        let (workspace, path) = crate::cleanup::Workspace::create(store, id)?;
+        self.workspace = Some(workspace);
+        Ok(path)
     }
 
     /// Whether the run with this trace ID is still supervised, by this or any
@@ -980,9 +1005,20 @@ impl RunLock {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|work| work.remove().is_err())
+        {
+            // Leave the lock file so a later writer can retry recovery.
+            crate::cleanup::warn();
+            return;
+        }
         // Remove the name before the descriptor closes, so an observer sees a
         // held lock or no lock. directory is live and name is NUL-terminated.
-        unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) };
+        if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            crate::cleanup::warn();
+        }
     }
 }
 

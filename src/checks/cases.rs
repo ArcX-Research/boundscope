@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
@@ -575,6 +576,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
     };
     instrument::check_report_paths(working)?;
     let snapshot = staging.path().join("project");
+    let staged = Directory::open(staging.path())?;
     let mut profiles = Vec::new();
     let mut programs = Vec::new();
     for planned in &plan.profiles {
@@ -641,18 +643,37 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                 trace.phase(Phase::Case, Some(index))?;
                 // An earlier case could have replaced the program.
                 built.verify()?;
-                let input = staging.path().join(input_path(&case.id));
-                let case_directory = directory.join(format!("case-{}", case.id));
+                let recorded = &plan.inputs[index];
+                let input = staged.checked_input(
+                    &input_path(&case.id),
+                    recorded.bytes,
+                    &recorded.sha256,
+                )?;
+                // A previous case can still write in the parent directory.
+                // Create a fresh name exclusively just before each run, and
+                // use the same random suffix for its separate report channel.
+                let scratch = tempfile::Builder::new()
+                    .prefix(&format!("case-{}-", case.id))
+                    .rand_bytes(12)
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .disable_cleanup(true) // the run lock owns the whole tree
+                    .tempdir_in(&directory)
+                    .map_err(|_| "cannot create a fresh case directory")?;
+                let case_directory = scratch.path();
+                let name = case_directory
+                    .file_name()
+                    .ok_or("missing case directory name")?;
                 private_dir(&case_directory.join("home"))?;
                 private_dir(&case_directory.join("tmp"))?;
+                private_dir(&logs)?;
                 let observed = instrument::observe(
                     instrument::Run {
                         plan: planned,
                         program: &built.path,
                         args: &case.args,
-                        cwd: &case_directory,
-                        stdin: Some(&input),
-                        logs: &logs.join(format!("case-{}", case.id)),
+                        cwd: case_directory,
+                        stdin: Some(input),
+                        logs: &logs.join(name),
                         limits: &target.limits,
                         isolation,
                         cancel,
@@ -1605,6 +1626,7 @@ mod tests {
             TimedOut,
             OutputLimit,
             DescendantsTerminated,
+            DescendantsEscaped,
             OutputIncomplete,
             Cancelled,
             SupervisorError,

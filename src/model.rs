@@ -40,6 +40,7 @@ pub enum CaseStatus {
     TimedOut,
     OutputLimit,
     DescendantsTerminated,
+    DescendantsEscaped,
     OutputIncomplete,
     SupervisorError,
 }
@@ -53,6 +54,7 @@ impl CaseStatus {
             Termination::TimedOut => Some(Self::TimedOut),
             Termination::OutputLimit => Some(Self::OutputLimit),
             Termination::DescendantsTerminated => Some(Self::DescendantsTerminated),
+            Termination::DescendantsEscaped => Some(Self::DescendantsEscaped),
             Termination::OutputIncomplete => Some(Self::OutputIncomplete),
             Termination::SupervisorError => Some(Self::SupervisorError),
         }
@@ -68,6 +70,7 @@ impl CaseStatus {
             Self::TimedOut => "timed_out",
             Self::OutputLimit => "output_limit",
             Self::DescendantsTerminated => "descendants_terminated",
+            Self::DescendantsEscaped => "descendants_escaped",
             Self::OutputIncomplete => "output_incomplete",
             Self::SupervisorError => "supervisor_error",
         }
@@ -255,6 +258,7 @@ mod tests {
             (CaseStatus::TimedOut, "timed_out"),
             (CaseStatus::OutputLimit, "output_limit"),
             (CaseStatus::DescendantsTerminated, "descendants_terminated"),
+            (CaseStatus::DescendantsEscaped, "descendants_escaped"),
             (CaseStatus::OutputIncomplete, "output_incomplete"),
             (CaseStatus::SupervisorError, "supervisor_error"),
             (CaseStatus::Cancelled, "cancelled"),
@@ -267,6 +271,7 @@ mod tests {
             Termination::TimedOut,
             Termination::OutputLimit,
             Termination::DescendantsTerminated,
+            Termination::DescendantsEscaped,
             Termination::OutputIncomplete,
             Termination::SupervisorError,
         ] {

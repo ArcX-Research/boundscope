@@ -1,4 +1,5 @@
 """CLI and raw stdio lifecycle regressions; requires only the Python standard library."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import select
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -247,6 +249,27 @@ class Interfaces(unittest.TestCase):
             session.send("tools/call", {"name":"get_report", "arguments":params}, 3)
             self.assertTrue(session.receive(3)["result"]["isError"])
 
+    def test_inherited_descriptors_do_not_reach_tools_or_cases(self):
+        with tempfile.TemporaryFile() as file:
+            fd = fcntl.fcntl(file, fcntl.F_DUPFD, 64)
+        self.addCleanup(os.close, fd)
+        tool = self.root / "compiler"
+        tool.write_text(
+            f"#!/bin/sh\n[ ! -e /dev/fd/{fd} ] || exit 23\n"
+            f'exec {shlex.quote(self.document["compiler"])} "$@"\n'
+        )
+        tool.chmod(0o700)
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        (self.root / "cases.c").write_text(
+            "#include <fcntl.h>\n"
+            f"int main(void) {{ return fcntl({fd}, F_GETFD) == -1 ? 0 : 5; }}\n"
+        )
+        checked = subprocess.run([str(CLI), "--store", str(self.store), "check", "fixture"],
+                                 cwd=self.root, capture_output=True, pass_fds=(fd,), timeout=60)
+        self.assertEqual(checked.returncode, 0, checked)
+        self.assertEqual(json.loads(checked.stdout)["outcome"], "no_errors_observed")
+
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
             result = self.cli(*command)
@@ -385,7 +408,7 @@ class Interfaces(unittest.TestCase):
                 send("notifications/initialized", {})
                 send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
                 until = time.monotonic() + 30
-                while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+                while not list(self.store.glob(".work-*/asan-ubsan/case-child-*/descendant.pid")):
                     self.assertLess(time.monotonic(), until)
                     time.sleep(0.02)
                 try:
@@ -448,7 +471,7 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(self.modern_request(watcher,"tasks/get",task_id,tasks=True)["result"]["status"], "working")
         self.assertEqual(self.modern_request(watcher,"tasks/cancel",task_id,tasks=True)["error"]["code"], -32602)
         until = time.monotonic() + 40
-        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child-*/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
         self.assertEqual(self.modern_request(owner,"tasks/cancel",task_id,tasks=True)["result"]["resultType"],"complete")
@@ -486,6 +509,48 @@ class Interfaces(unittest.TestCase):
         (self.store / task["taskId"] / "report.json").write_text("{}")
         self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux subreaper")
+    def test_idle_mcp_collects_a_late_helper_without_another_request(self):
+        release = self.root / "release"
+        self.document["targets"][0]["cases"][0]["args"] = [str(release)]
+        self.save_config()
+        (self.root / "cases.c").write_text("""#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int ready[2];
+    if (pipe(ready)) return 1;
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (!child) {
+        if (setsid() < 0 || write(ready[1], "x", 1) != 1) _exit(3);
+        for (int i = 0; i < 15 && access(argv[1], F_OK); i++) sleep(1);
+        _exit(0);
+    }
+    close(ready[1]);
+    char ack;
+    if (read(ready[0], &ack, 1) != 1) return 4;
+    printf("%ld\\n", (long)child);
+    return 0;
+}
+""")
+        session = self.session()
+        session.initialize()
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
+        summary = session.receive(2, timeout=60)["result"]["structuredContent"]
+        self.assertEqual(summary["outcome"], "incomplete", summary)
+        self.assertEqual(summary["profiles"][0]["cases"][0]["status"], "descendants_escaped")
+        path = self.store / summary["id"] / "streams/asan-ubsan/cases/safe.stdout"
+        child = int(path.read_text().strip())
+        self.assertTrue(Path(f"/proc/{child}").exists())
+        release.touch()
+        until = time.monotonic() + 10
+        while Path(f"/proc/{child}").exists():
+            self.assertIsNone(session.process.poll())
+            self.assertLess(time.monotonic(), until, "exited helper was never reaped")
+            time.sleep(0.05)
+        self.assertIsNone(session.process.poll())
+
     def test_trace_progress_correlates_cancelled_work_and_rejects_bad_tokens(self):
         session = self.session()
         session.initialize()
@@ -506,8 +571,8 @@ class Interfaces(unittest.TestCase):
         self.assertRegex(trace_id, r"^[a-f0-9]{32}$")
         self.assertTrue((self.store / "traces" / f"{trace_id}.jsonl").is_file())
         self.assertNotIn(str(self.root), json.dumps(progress))
-        until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+        until = time.monotonic() + 60
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child-*/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
         session.send("notifications/cancelled", {"requestId": 40})
@@ -524,8 +589,8 @@ class Interfaces(unittest.TestCase):
         self.save_config()
         session.initialize()
         session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 10)
-        until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+        until = time.monotonic() + 60
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child-*/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
 
@@ -572,6 +637,50 @@ class Interfaces(unittest.TestCase):
         self.assert_cancelled_report()
         session.send("ping", {}, 13)
         self.assertEqual(session.receive(13)["result"], {})
+
+    def test_sigquit_cancels_the_active_group(self):
+        session = self.session()
+        self.start_long_case(session)
+        session.process.send_signal(signal.SIGQUIT)
+        self.assertEqual(session.process.wait(timeout=10), 0)
+        self.assert_cancelled_report()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires PR_SET_PDEATHSIG")
+    def test_direct_child_dies_if_the_supervisor_is_killed(self):
+        marker = self.root / "started.pid"
+        tool = self.root / "compiler"
+        tool.write_text(f'#!/bin/sh\necho $$ > {shlex.quote(str(marker))}\nexec /bin/sleep 8\n')
+        tool.chmod(0o700)
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        with subprocess.Popen([str(CLI), "--store", str(self.store), "check", "fixture"],
+                              cwd=self.root, stderr=subprocess.DEVNULL) as process:
+            try:
+                until = time.monotonic() + 10
+                while not marker.exists() or not marker.read_text().strip():
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(0.02)
+            finally:
+                process.kill()
+        pid = int(marker.read_text())
+        until = time.monotonic() + 3
+        while True:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith("Z"):
+                break
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
+        self.assertFalse(list(self.store.glob("*/report.json")))
+        self.assertTrue(list(self.store.glob(".work-*")))
+        self.assertTrue(list(self.store.glob("locks/*.lock")))
+        # Read commands leave interrupted work in place. A new writer
+        # recovers it under the stale lock and preserves the trace.
+        self.assertEqual(self.cli("list-reports").returncode, 0)
+        self.assertTrue(list(self.store.glob(".work-*")))
+        self.assertEqual(self.cli("check", "unregistered").returncode, 2)
+        self.assertFalse(list(self.store.glob(".work-*")))
+        self.assertFalse(list(self.store.glob("locks/*.lock")))
+        self.assertEqual(len(list(self.store.glob("traces/*.jsonl"))), 2)
 
     def test_disconnect_cancels_process_group(self):
         session = self.session()

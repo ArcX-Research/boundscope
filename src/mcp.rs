@@ -310,6 +310,12 @@ struct Active {
 }
 
 pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
+    serve_with_idle(engine, shutdown, || {})
+}
+
+/// Call the host's bounded maintenance function only while no execution
+/// worker exists. Evidence reads can still be active but never spawn tools.
+pub fn serve_with_idle(engine: Engine, shutdown: Arc<AtomicBool>, idle: impl Fn()) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(16);
     thread::spawn(move || read_frames(sender));
     let (mut output, writer) = Output::open()?;
@@ -364,6 +370,9 @@ pub fn serve(engine: Engine, shutdown: Arc<AtomicBool>) -> Result<()> {
                 {
                     success(&output, &work.id, tool_result(completion))?;
                 }
+            }
+            if active.is_none() {
+                idle();
             }
             let frame = match receiver.recv_timeout(Duration::from_millis(20)) {
                 Ok(Input::Frame(frame)) => frame,

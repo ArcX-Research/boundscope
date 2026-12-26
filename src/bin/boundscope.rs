@@ -11,10 +11,7 @@ use clap::{Args as Arguments, Parser, Subcommand};
 use std::{
     io::{IsTerminal, Write},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 #[derive(Parser)]
@@ -288,11 +285,8 @@ fn main() {
         Action::Check { .. } | Action::Retest { .. } | Action::Analyze { .. }
     );
     if executing {
-        let signal = cancel.clone();
-        if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
-            diagnostic(&format!(
-                "boundscope: cannot install cancellation handler: {e}\n"
-            ));
+        if let Err(e) = boundscope::process::install_supervisor(cancel.clone()) {
+            diagnostic(&format!("boundscope: {e}\n"));
             std::process::exit(2);
         }
     }
