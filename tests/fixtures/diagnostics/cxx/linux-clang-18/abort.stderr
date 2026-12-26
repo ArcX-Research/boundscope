@@ -1,0 +1,13 @@
+=================================================================
+==117==ERROR: AddressSanitizer: ABRT on unknown address 0x03e900000075 (pc 0xffffb06c74a8 bp 0xffffe69cca90 sp 0xffffe69cca80 T0)
+    #0 0xffffb06c74a8  (/lib/aarch64-linux-gnu/libc.so.6+0x874a8) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #1 0xffffb067cb78 in raise (/lib/aarch64-linux-gnu/libc.so.6+0x3cb78) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #2 0xffffb0667dfc in abort (/lib/aarch64-linux-gnu/libc.so.6+0x27dfc) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xaaaac39c5098 in main /fixture/evidence staging/project/names.cpp:109:9
+    #4 0xffffb06684c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #5 0xffffb0668594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #6 0xaaaac38e67ac in _start (/fixture/work/program+0x367ac) (BuildId: c7f01f943a01777497d4e09f8d9c9ae1bc4b0f7d)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/lib/aarch64-linux-gnu/libc.so.6+0x874a8) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc) 
+==117==ABORTING

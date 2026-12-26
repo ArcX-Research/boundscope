@@ -1,0 +1,19 @@
+=================================================================
+==36575==ERROR: AddressSanitizer: SEGV on unknown address 0xfffffffffffffff8 (pc 0x0001044dd758 bp 0x00016b9231b0 sp 0x00016b9231a0 T0)
+==36575==The signal is caused by a READ memory access.
+    #0 0x0001044dd758 in call(void (*)()) /fixture/evidence staging/project/names.cpp:80:5
+    #1 0x0001044dcf1c in main /fixture/evidence staging/project/names.cpp:107:9
+    #2 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+==36575==Register values:
+ x[0] = 0x0000000000000000   x[1] = 0x0000000000000000   x[2] = 0x00000001044e24e0   x[3] = 0x0000000000000000  
+ x[4] = 0x0000000000000045   x[5] = 0x0000000000000001   x[6] = 0x0000000000000000   x[7] = 0x0000000000000001  
+ x[8] = 0x0000000000000000   x[9] = 0x0000000000000000  x[10] = 0x0000000000000000  x[11] = 0x00000080208bc49d  
+x[12] = 0x0000000000000001  x[13] = 0x0000000000000002  x[14] = 0xf9f90200f9f90700  x[15] = 0x00007fffffffffff  
+x[16] = 0x000000010499b0d8  x[17] = 0x00000001f255d1a8  x[18] = 0x0000000000000000  x[19] = 0x000000016b9231c0  
+x[20] = 0x0000000106110000  x[21] = 0x0000008020c42000  x[22] = 0x00006020000000b0  x[23] = 0x0000000000000002  
+x[24] = 0x000000016b923a7b  x[25] = 0x0000000106110000  x[26] = 0x0000008000020000  x[27] = 0x0000000000000000  
+x[28] = 0x0000000000000000     fp = 0x000000016b9231b0     lr = 0x00000001044dcf20     sp = 0x000000016b9231a0  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /fixture/evidence staging/project/names.cpp:80:5 in call(void (*)())
+==36575==ABORTING

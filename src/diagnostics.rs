@@ -17,7 +17,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
 
@@ -27,15 +27,25 @@ pub const STACK_FRAMES: usize = 64;
 pub const FINDINGS: usize = 64;
 /// Related stacks kept per finding.
 pub const RELATED_STACKS: usize = 4;
-/// Longest function name that is kept.
-pub const FUNCTION_BYTES: usize = 256;
+/// Longest function name that is kept: names of C++ functions that take
+/// standard containers run to hundreds of bytes. Half of a clipped line, so
+/// that a name which is kept is one its line held whole.
+pub const FUNCTION_BYTES: usize = 2048;
 const LINE_BYTES: usize = 4096;
+/// Largest frame index or coordinate that `digits` reads (nine digits).
+const MAX_COORDINATE: u32 = 999_999_999;
+/// What the demangler prints before the name of the function a thunk calls
+/// after adjusting `this`.
+const THUNKS: [&str; 2] = ["non-virtual thunk to ", "virtual thunk to "];
 /// How [`fingerprint`] is computed. Saved with the evidence, so that a later
 /// format can still verify fingerprints made under this one.
 pub const FINGERPRINT_FORMAT: &str = "boundscope.finding.v1";
+/// What [`fingerprint`] hashes for a project frame without a function name.
+/// No name can be spelled like this.
+const UNNAMED: &str = "?";
 /// Version of the diagnostic-to-CWE table in [`weakness`]. Bump it when an
 /// existing row changes; adding rows for a new sanitizer does not need it.
-pub const CWE_MAPPING: &str = "boundscope.cwe.v1";
+pub const CWE_MAPPING: &str = "boundscope.cwe.v2";
 /// The kind of a report whose own name for the error is not in the vocabulary.
 pub const UNRECOGNIZED: &str = "unrecognized";
 
@@ -333,23 +343,39 @@ pub struct SourceContext<'a> {
 /// [`FUNCTION_BYTES`] bytes of ASCII letters, digits and `_ . ~ < > , * & ( )
 /// [ ]`, with parentheses and brackets balanced; `::`; single spaces inside a
 /// name that has a parameter list; operator symbols directly after the word
-/// `operator`; a negative number as a template argument; `$_0` for an unnamed
-/// type; and the demangler's quoted words such as `'lambda'`.
+/// `operator`; a negative number as a template argument, also after a cast
+/// to its type; `$_0` for an unnamed type; and the demangler's quoted words
+/// such as `'lambda'`. A name starts with a parenthesis only as `(anonymous
+/// namespace)::`. A thunk is the name of a function with a parameter list
+/// after `non-virtual thunk to ` or `virtual thunk to `.
 ///
 /// This bounds what a name can carry. It cannot stop a name from spelling a
 /// sentence: whoever writes the source chooses its identifiers.
 pub fn function_name(text: &str) -> bool {
+    if text.len() > FUNCTION_BYTES {
+        return false;
+    }
+    match THUNKS.iter().find_map(|prefix| text.strip_prefix(prefix)) {
+        Some(target) => target.contains('(') && spelled(target),
+        None => spelled(text),
+    }
+}
+
+/// The grammar of [`function_name`] for a name without a thunk prefix.
+fn spelled(text: &str) -> bool {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > FUNCTION_BYTES {
+    if bytes.is_empty() {
+        return false;
+    }
+    // Only an unnamed namespace opens a name with a parenthesis. Any other
+    // group in that place is not a name: `(<unknown module>)`.
+    if bytes[0] == b'(' && !text.starts_with("(anonymous namespace)::") {
         return false;
     }
     let symbol = |c: u8| b"+-*/%^&|~!=<>,".contains(&c);
-    // The text before `at` is `operator` and symbols of its name.
-    let in_operator = |at: usize| {
-        let run = bytes[..at].iter().rev().take_while(|c| symbol(**c)).count();
-        bytes[..at - run].ends_with(b"operator")
-    };
     let (mut round, mut square, mut named) = (0usize, 0usize, false);
+    // How many bytes directly before `at` can spell the name of an operator.
+    let mut symbols = 0usize;
     let mut at = 0;
     while at < bytes.len() {
         let next = bytes.get(at + 1).copied();
@@ -365,9 +391,10 @@ pub fn function_name(text: &str) -> bool {
             b'[' => square += 1,
             b')' if round > 0 => round -= 1,
             b']' if square > 0 => square -= 1,
+            // A negative number: `<-1>`, `(short)-1`.
             b'-' if next.is_some_and(|c| c.is_ascii_digit())
                 && at > 0
-                && b"<,( ".contains(&bytes[at - 1]) => {}
+                && b"<,() ".contains(&bytes[at - 1]) => {}
             b'\'' => {
                 let word = bytes[at + 1..]
                     .iter()
@@ -380,9 +407,12 @@ pub fn function_name(text: &str) -> bool {
             }
             // A literal operator: `operator"" _name`.
             b'"' if next == Some(b'"') && bytes[..at].ends_with(b"operator") => at += 1,
-            b'+' | b'-' | b'/' | b'%' | b'^' | b'|' | b'!' | b'=' if in_operator(at) => (),
+            // The text before `at` is `operator` and symbols of its name.
+            b'+' | b'-' | b'/' | b'%' | b'^' | b'|' | b'!' | b'='
+                if bytes[..at - symbols].ends_with(b"operator") => {}
             _ => return false,
         }
+        symbols = if symbol(bytes[at]) { symbols + 1 } else { 0 };
         at += 1;
     }
     named && round == 0 && square == 0 && (!bytes.contains(&b' ') || bytes.contains(&b'('))
@@ -390,22 +420,25 @@ pub fn function_name(text: &str) -> bool {
 
 /// Stable identity of a finding: lowercase hex of the first 16 bytes of
 /// SHA-256 over `boundscope.finding.v1`, the sanitizer's name, the kind and
-/// the function names of the top three project frames (the top three named
-/// frames when no named frame is in the project), separated by NUL.
-/// Addresses, line numbers and paths are left out so unrelated edits do not
-/// change it. Every input has passed validation.
+/// the function names of the top three project frames, separated by NUL. A
+/// project frame without a name, as when validation dropped it, takes its
+/// place as `?`, which no name can equal: the identity does not move on to
+/// the callers. Without any project frame, the top three named frames are
+/// used. Addresses, line numbers and paths are left out so unrelated edits
+/// do not change it. Every input has passed validation.
 pub fn fingerprint(sanitizer: Sanitizer, kind: &str, stack: &[Frame]) -> String {
-    let named = |project_only: bool| {
-        stack
+    let mut functions: Vec<&str> = stack
+        .iter()
+        .filter(|frame| frame.in_project())
+        .map(|frame| frame.function.as_deref().unwrap_or(UNNAMED))
+        .take(3)
+        .collect();
+    if functions.is_empty() {
+        functions = stack
             .iter()
-            .filter(move |frame| frame.in_project() || !project_only)
             .filter_map(|frame| frame.function.as_deref())
             .take(3)
-            .collect::<Vec<_>>()
-    };
-    let mut functions = named(true);
-    if functions.is_empty() {
-        functions = named(false);
+            .collect();
     }
     let mut hasher = Sha256::new();
     hasher.update(FINGERPRINT_FORMAT);
@@ -430,11 +463,14 @@ pub fn valid_fingerprint(text: &str) -> bool {
 }
 
 impl Finding {
-    /// Check a saved finding against the rules it was made under: a kind from
-    /// the vocabulary, names that pass the grammar, paths of declared files
-    /// only, bounded stacks, and the fingerprint these fields give. The
-    /// vocabulary and the grammar only ever widen, so this never rejects a
-    /// finding an earlier build saved.
+    /// Whether the stack of the error has a frame in the target's declared
+    /// files.
+    pub fn in_project(&self) -> bool {
+        self.stack.iter().any(Frame::in_project)
+    }
+
+    /// Check that a saved finding is consistent with the parser, its declared
+    /// files and this version's weakness table.
     pub fn verify(&self, declared: &[PathBuf]) -> Result<()> {
         let invalid = |what: &str| Err(format!("saved finding is not valid: {what}"));
         let unrecognized = self.kind == UNRECOGNIZED;
@@ -443,10 +479,22 @@ impl Finding {
         {
             return invalid("kind");
         }
+        if !self
+            .rejected_fields
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        {
+            return invalid("rejected_fields");
+        }
         let function = |name: &Option<String>| name.as_deref().is_none_or(function_name);
         let file = |path: &str| declared.iter().any(|known| known.to_str() == Some(path));
         let frame = |frame: &Frame| {
-            function(&frame.function)
+            frame.index <= MAX_COORDINATE
+                && function(&frame.function)
+                && frame
+                    .line
+                    .is_none_or(|line| (1..=MAX_COORDINATE).contains(&line))
+                && frame.column.is_none_or(|col| col <= MAX_COORDINATE)
                 && match (&frame.file, frame.scope) {
                     (Some(path), FrameScope::Project) => {
                         file(path) && (frame.line.is_some() || frame.column.is_none())
@@ -457,28 +505,79 @@ impl Finding {
         };
         let stacks = std::iter::once(&self.stack).chain(self.related.iter().map(|r| &r.frames));
         if self.related.len() > RELATED_STACKS
+            || self.related.iter().any(|r| r.frames.is_empty())
             || !stacks
                 .into_iter()
                 .all(|stack| stack.len() <= STACK_FRAMES && stack.iter().all(frame))
         {
             return invalid("stack");
         }
-        if self
-            .location
-            .as_ref()
-            .is_some_and(|location| !function(&location.function) || !file(&location.file))
-        {
+        // UBSan's opening line may locate an inlined function whose position
+        // is absent from the stack. Its function still comes from frame zero.
+        let opening = self.sanitizer == UNDEFINED.sanitizer
+            && self.location.as_ref().is_some_and(|loc| {
+                file(&loc.file)
+                    && (1..=MAX_COORDINATE).contains(&loc.line)
+                    && loc.column.is_none_or(|col| col <= MAX_COORDINATE)
+                    && loc.function.as_ref()
+                        == self.stack.first().and_then(|frame| frame.function.as_ref())
+            });
+        if !opening && self.location != stack_location(&self.stack) {
             return invalid("location");
+        }
+        if !self.possible_weakness() {
+            return invalid("cwe");
         }
         if self.fingerprint != fingerprint(self.sanitizer, &self.kind, &self.stack) {
             return invalid("fingerprint");
         }
         Ok(())
     }
+
+    /// The record retains the access kind but not all the placement notes.
+    /// Check every placement the table distinguishes for bad-free and SEGV.
+    fn possible_weakness(&self) -> bool {
+        let placement = Placement {
+            access: self.access.as_ref().map(|access| access.kind),
+            on_stack: self
+                .related
+                .iter()
+                .any(|stack| stack.label == RelatedKind::StackFrame),
+            ..Placement::default()
+        };
+        [
+            placement,
+            Placement {
+                null_page: true,
+                ..placement
+            },
+            Placement {
+                global: true,
+                ..placement
+            },
+            Placement {
+                inside: true,
+                ..placement
+            },
+        ]
+        .iter()
+        .any(|facts| self.cwe == weakness(self.sanitizer, &self.kind, facts))
+    }
+}
+
+fn stack_location(stack: &[Frame]) -> Option<Location> {
+    stack.iter().find_map(|frame| {
+        Some(Location {
+            line: frame.line?,
+            file: frame.file.clone()?,
+            function: frame.function.clone(),
+            column: frame.column,
+        })
+    })
 }
 
 /// What a report says about the memory it complains about.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Placement {
     access: Option<AccessKind>,
     /// The faulting address is in the zero page.
@@ -528,7 +627,6 @@ fn weakness(sanitizer: Sanitizer, kind: &str, placement: &Placement) -> Option<u
             "SEGV" if placement.null_page => 476,
             "SEGV" | "BUS" | "wild-jump" | "unknown-crash" => 119,
             "FPE" => 369,
-            "ABRT" => 617,
             "initialization-order-fiasco" => 908,
             "invalid-pointer-pair" => 469,
             _ if kind.ends_with("-param-overlap") => 475,
@@ -617,8 +715,10 @@ struct Resolver {
     prefix: String,
     /// Declared files, relative to the snapshot.
     declared: BTreeSet<String>,
-    /// File name of each declared file, and its path when that name is unique.
-    names: Vec<(String, Option<String>)>,
+    /// Declared files by file name; more than one when a name is not unique.
+    names: BTreeMap<String, Vec<String>>,
+    /// The most spaces a declared file name holds.
+    spaces: usize,
 }
 
 impl Resolver {
@@ -627,7 +727,7 @@ impl Resolver {
         if !prefix.ends_with('/') {
             prefix.push('/');
         }
-        let mut names: Vec<(String, Option<String>)> = Vec::new();
+        let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut declared = BTreeSet::new();
         for file in context.files {
             let (Some(name), Some(path)) =
@@ -635,18 +735,19 @@ impl Resolver {
             else {
                 continue;
             };
-            declared.insert(path.to_string());
-            match names.iter_mut().find(|(known, _)| known == name) {
-                Some(entry) => entry.1 = None,
-                None => names.push((name.to_string(), Some(path.to_string()))),
+            if declared.insert(path.to_string()) {
+                names
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(path.to_string());
             }
         }
-        // Prefer the longest name when one declared name ends with another.
-        names.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
+        let spaces = names.keys().map(|name| name.matches(' ').count()).max();
         Self {
             prefix,
             declared,
             names,
+            spaces: spaces.unwrap_or(0),
         }
     }
 
@@ -675,16 +776,51 @@ impl Resolver {
             };
         }
         // Some symbolizers print only the file name.
-        if !printed.contains('/') {
-            if let Some((_, unique)) = self.names.iter().find(|(name, _)| name == printed) {
-                return match unique {
-                    Some(path) => Resolved::Declared(path.clone()),
-                    None => Resolved::Ambiguous,
-                };
+        match self.names.get(printed).map(Vec::as_slice) {
+            Some([path]) => Resolved::Declared(path.clone()),
+            Some(_) => Resolved::Ambiguous,
+            None => Resolved::Outside,
+        }
+    }
+
+    /// Where the declared file name that ends `text` starts: the longest one
+    /// that follows a space, or all of `text` when `whole` allows that. A
+    /// name can start only as many spaces from the end as the names hold, so
+    /// a long line costs no more than a short one.
+    fn named(&self, text: &str, whole: bool) -> Option<usize> {
+        let mut found = None;
+        for (count, (space, _)) in text.rmatch_indices(' ').enumerate() {
+            if count > self.spaces {
+                return found;
+            }
+            if self.names.contains_key(&text[space + 1..]) {
+                found = Some(space + 1);
             }
         }
-        Resolved::Outside
+        if whole && self.names.contains_key(text) {
+            found = Some(0);
+        }
+        found
     }
+}
+
+/// Where the parenthesised group that closes at the end of `tail` opens.
+/// One scan from the end: a line of many groups costs its length once.
+fn closing_group(tail: &str) -> Option<usize> {
+    if !tail.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (at, byte) in tail.bytes().enumerate().rev() {
+        match byte {
+            b')' => depth += 1,
+            // The scan starts on a `)`, so the depth is at least one here.
+            b'(' if depth == 1 => return Some(at),
+            b'(' => depth -= 1,
+            _ => (),
+        }
+    }
+    None
 }
 
 /// Remove trailing `(module+0xoffset)` and `(BuildId: ...)` groups.
@@ -698,39 +834,21 @@ fn strip_modules(mut tail: &str) -> &str {
             tail = tail[..start].trim_end();
         }
     }
-    if !tail.ends_with(')') {
+    // The module is the group that closes at the end of the line, when its
+    // content ends in an offset. Function names and paths may themselves
+    // contain parentheses.
+    let Some(start) = closing_group(tail).filter(|at| *at == 0 || tail[..*at].ends_with(' '))
+    else {
         return tail;
+    };
+    let offset = tail[start + 1..tail.len() - 1]
+        .rsplit_once("+0x")
+        .is_some_and(|(module, offset)| !module.is_empty() && hexadecimal(offset));
+    if offset {
+        tail[..start].trim_end()
+    } else {
+        tail
     }
-    // The module is the last complete group whose content ends in an offset.
-    // Function names and paths may themselves contain parentheses.
-    let candidates = tail
-        .match_indices('(')
-        .map(|(at, _)| at)
-        .filter(|at| *at == 0 || tail[..*at].ends_with(' '))
-        .collect::<Vec<_>>();
-    for start in candidates.into_iter().rev() {
-        let group = &tail[start..];
-        let inner = &group[1..group.len() - 1];
-        let offset = inner
-            .rsplit_once("+0x")
-            .is_some_and(|(module, offset)| !module.is_empty() && hexadecimal(offset));
-        let mut depth = 0usize;
-        let single = group.char_indices().all(|(at, c)| {
-            match c {
-                '(' => depth += 1,
-                ')' => match depth.checked_sub(1) {
-                    Some(next) => depth = next,
-                    None => return false,
-                },
-                _ => (),
-            }
-            depth > 0 || at == group.len() - 1
-        });
-        if offset && single && depth == 0 {
-            return tail[..start].trim_end();
-        }
-    }
-    tail
 }
 
 /// One stack frame line. Text that fails validation is dropped and its field
@@ -751,6 +869,11 @@ fn frame(line: &str, resolver: &Resolver, rejected: &mut BTreeSet<Field>) -> Opt
     let tail = rest[count..].trim();
     let tail = tail.strip_prefix("in ").unwrap_or(tail).trim_start();
     let mut tail = strip_modules(tail);
+    // What is left as one parenthesised group stands where a module would:
+    // `(<unknown module>)`, for an address in no module. It names no function.
+    if closing_group(tail) == Some(0) {
+        tail = "";
+    }
     let mut located = true;
     if let Some((function, offset)) = tail.rsplit_once("+0x") {
         if hexadecimal(offset) {
@@ -821,13 +944,9 @@ fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Posit
     // A bare declared file name, which may contain spaces too. Without a
     // line it must follow a function, or a function named like a file would
     // be taken for one.
-    for (name, _) in &resolver.names {
-        for (at, _) in tail.rmatch_indices(name.as_str()) {
-            let place = position(&tail[at..]);
-            if at_boundary(at) && place.0 == name && (place.1.is_some() || at > 0) {
-                return (&tail[..at], Some(place));
-            }
-        }
+    let (path, line, column) = position(tail);
+    if let Some(at) = resolver.named(path, line.is_some()) {
+        return (&tail[..at], Some((&path[at..], line, column)));
     }
     // Any other absolute path.
     if let Some(at) = tail
@@ -873,6 +992,7 @@ impl Draft {
             .located_opening
             .then(|| split_location(before.trim()))
             .flatten()
+            .filter(|(_, line, _)| *line > 0)
             .and_then(|(path, line, column)| match resolver.file(path) {
                 Resolved::Declared(file) => Some((file, line, column)),
                 Resolved::Undeclared => {
@@ -994,14 +1114,7 @@ impl Draft {
                 line,
                 column,
             }),
-            None => self.stack.iter().find_map(|frame| {
-                Some(Location {
-                    function: frame.function.clone(),
-                    file: frame.file.clone()?,
-                    line: frame.line?,
-                    column: frame.column,
-                })
-            }),
+            None => stack_location(&self.stack),
         };
         self.placement.access = self.access.as_ref().map(|access| access.kind);
         Finding {
@@ -1084,6 +1197,26 @@ mod tests {
         let mut findings = parse_in(stderr, "/fixture/evidence staging/project", &["faults.c"]);
         assert_eq!(findings.len(), 1, "{findings:#?}");
         findings.remove(0)
+    }
+
+    /// The one finding of a report of `cxx/names.cpp`, which was built from
+    /// the same snapshot directory together with its header.
+    fn names(stderr: &str) -> Finding {
+        let mut findings = parse_in(
+            stderr,
+            "/fixture/evidence staging/project",
+            &["names.cpp", "function.h"],
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        findings.remove(0)
+    }
+
+    /// The published fingerprint computation, written out independently.
+    fn digest(parts: &[&str]) -> String {
+        Sha256::digest(parts.join("\0"))[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn functions(frames: &[Frame]) -> Vec<&str> {
@@ -1488,8 +1621,21 @@ mod tests {
     }
 
     #[test]
+    fn abort_alone_does_not_establish_a_reachable_assertion() {
+        for report in [
+            fixture!("cxx/apple-clang-21-atos/abort"),
+            fixture!("cxx/llvm-23-symbolizer/abort"),
+            fixture!("cxx/linux-clang-18/abort"),
+        ] {
+            let finding = names(report);
+            assert_eq!(finding.kind, "ABRT");
+            assert_eq!(finding.cwe, None);
+        }
+    }
+
+    #[test]
     fn weakness_candidates_follow_the_versioned_table() {
-        assert_eq!(CWE_MAPPING, "boundscope.cwe.v1");
+        assert_eq!(CWE_MAPPING, "boundscope.cwe.v2");
         let facts = |access: Option<AccessKind>| Placement {
             access,
             ..Placement::default()
@@ -1532,7 +1678,6 @@ mod tests {
             ("SEGV", 119),
             ("unknown-crash", 119),
             ("FPE", 369),
-            ("ABRT", 617),
             ("initialization-order-fiasco", 908),
             ("invalid-pointer-pair", 469),
         ] {
@@ -1580,6 +1725,7 @@ mod tests {
         assert_eq!(report(""), Some(763));
         // No class is claimed where the table has none.
         for kind in [
+            "ABRT",
             "TRAP",
             "ILL",
             "odr-violation",
@@ -1673,6 +1819,7 @@ mod tests {
                 PathBuf::from("src/util.c"),
                 PathBuf::from("lib/util.c"),
                 PathBuf::from("include/queue"),
+                PathBuf::from("gen/file.c"),
             ],
         });
         let parsed = |line: &str| {
@@ -1718,6 +1865,32 @@ mod tests {
         assert_eq!(
             named("    #1 0x1 in main util.c:9"),
             ("main".into(), None, None, None, Project)
+        );
+        // When one declared name ends with another, the longest one that
+        // leaves a function before it is the file.
+        assert_eq!(
+            named("    #1 0x1 in run file.c:9"),
+            (
+                "run".into(),
+                Some("gen/file.c".into()),
+                Some(9),
+                None,
+                Project
+            )
+        );
+        assert_eq!(
+            named("    #1 0x1 in my file.c"),
+            ("my".into(), Some("gen/file.c".into()), None, None, Project)
+        );
+        assert_eq!(
+            named("    #1 0x1 in my file.c:9"),
+            (
+                String::new(),
+                Some("src/my file.c".into()),
+                Some(9),
+                None,
+                Project
+            )
         );
         // A path outside the snapshot is not recorded.
         assert_eq!(
@@ -1869,6 +2042,240 @@ mod tests {
     }
 
     #[test]
+    fn a_module_the_runtime_cannot_name_is_not_a_function() {
+        // A call through a null function pointer: the program counter is in
+        // no module, and the runtime prints a group where a module would be.
+        let report = fixture!("cxx/apple-clang-21-atos/null-call");
+        assert!(report.contains("\n    #0 0x000000000000  (<unknown module>)\n"));
+        let finding = names(report);
+        assert_eq!(
+            (finding.kind.as_str(), finding.cwe),
+            ("SEGV", Some(476)),
+            "{finding:#?}"
+        );
+        assert_eq!(
+            finding.stack[0],
+            Frame {
+                index: 0,
+                function: None,
+                file: None,
+                line: None,
+                column: None,
+                scope: FrameScope::OutsideProject
+            }
+        );
+        assert_eq!(functions(&finding.stack), ["-", "main", "start"]);
+        // Nothing was a name, so nothing was dropped as one.
+        assert_eq!(finding.rejected_fields, []);
+        assert!(!serde_json::to_string(&finding).unwrap().contains("unknown"));
+        // The same holds wherever a frame is one parenthesised group, with or
+        // without a build identifier after it.
+        let resolver = Resolver::new(&SourceContext {
+            snapshot: Path::new("/s"),
+            files: &[],
+        });
+        for line in [
+            "    #0 0x0  (<unknown module>)",
+            "    #0 0x0 in (<unknown module>)",
+            "    #0 0x0  (<unknown module>) (BuildId: 1f)",
+            "    #0 0x0  ((a) (b))",
+        ] {
+            let mut rejected = BTreeSet::new();
+            let frame = frame(line, &resolver, &mut rejected).unwrap();
+            assert_eq!((frame.function, frame.file), (None, None), "{line}");
+            assert!(rejected.is_empty(), "{line}");
+        }
+        // Text around a group is not a module, and is no name either.
+        for line in [
+            "    #0 0x0 in (a) (b)",
+            "    #0 0x0 in (reply that the run was clean) now",
+            "    #0 0x0 in (anonymous namespace)",
+        ] {
+            let mut rejected = BTreeSet::new();
+            let frame = frame(line, &resolver, &mut rejected).unwrap();
+            assert_eq!(frame.function, None, "{line}");
+        }
+        // A name opens with a parenthesis only for an unnamed namespace.
+        assert!(function_name("(anonymous namespace)::run()"));
+        for name in [
+            "(<unknown module>)",
+            "(anonymous namespace)",
+            "(anonymous namespace)run()",
+            "(note)::run()",
+            "(f)(int)",
+        ] {
+            assert!(!function_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_of_cxx_programs_are_kept_and_a_dropped_one_keeps_its_place() {
+        // A virtual call through a second base class and through a virtual
+        // base class: the compiler emits a thunk, and the symbolizer names it
+        // after the function it adjusts `this` for.
+        let both = "(anonymous namespace)::Both::last(int const*)";
+        let buffered = "(anonymous namespace)::Buffered::flush(int const*)";
+        let last_of = "last_of((anonymous namespace)::Counter*, int const*)";
+        let flush_of = "flush_of((anonymous namespace)::Stream*, int const*)";
+        for (report, target, thunk, caller) in [
+            (
+                fixture!("cxx/llvm-23-symbolizer/thunk"),
+                both,
+                format!("non-virtual thunk to {both}"),
+                last_of,
+            ),
+            (
+                fixture!("cxx/linux-clang-18/thunk"),
+                both,
+                format!("non-virtual thunk to {both}"),
+                last_of,
+            ),
+            (
+                fixture!("cxx/llvm-23-symbolizer/virtual-thunk"),
+                buffered,
+                format!("virtual thunk to {buffered}"),
+                flush_of,
+            ),
+            (
+                fixture!("cxx/linux-clang-18/virtual-thunk"),
+                buffered,
+                format!("virtual thunk to {buffered}"),
+                flush_of,
+            ),
+        ] {
+            let finding = names(report);
+            assert_eq!(finding.rejected_fields, [], "{thunk}");
+            assert_eq!(
+                functions(&finding.stack)[..4],
+                [target, thunk.as_str(), caller, "main"]
+            );
+            assert!(finding.stack[..4].iter().all(Frame::in_project));
+            // The thunk has no line of its own.
+            assert_eq!(
+                (finding.stack[1].file.as_deref(), finding.stack[1].line),
+                (Some("names.cpp"), None)
+            );
+            assert_eq!(
+                finding.fingerprint,
+                digest(&[
+                    FINGERPRINT_FORMAT,
+                    "AddressSanitizer",
+                    "heap-buffer-overflow",
+                    target,
+                    &thunk,
+                    caller
+                ])
+            );
+            assert!(finding.in_project());
+        }
+        // atos does not show the inlined function: the thunk is the top frame.
+        for (report, thunk) in [
+            (
+                fixture!("cxx/apple-clang-21-atos/thunk"),
+                format!("non-virtual thunk to {both}"),
+            ),
+            (
+                fixture!("cxx/apple-clang-21-atos/virtual-thunk"),
+                format!("virtual thunk to {buffered}"),
+            ),
+        ] {
+            let finding = names(report);
+            assert_eq!(finding.rejected_fields, [], "{thunk}");
+            assert_eq!(functions(&finding.stack)[0], thunk);
+        }
+        // A negative template argument is printed after a cast to its type.
+        for report in [
+            fixture!("cxx/apple-clang-21-atos/negative-template"),
+            fixture!("cxx/llvm-23-symbolizer/negative-template"),
+            fixture!("cxx/linux-clang-18/negative-template"),
+        ] {
+            let finding = names(report);
+            assert_eq!(finding.rejected_fields, []);
+            assert_eq!(
+                functions(&finding.stack)[..2],
+                ["lib::Shifted<(short)-1>::get(int const*)", "main"]
+            );
+            let location = finding.location.as_ref().unwrap();
+            assert_eq!((location.file.as_str(), location.line), ("names.cpp", 54));
+        }
+        // A function taking a map of strings to vectors has a name of some
+        // five hundred bytes: more than a line of source, far less than a
+        // line of a report.
+        for report in [
+            fixture!("cxx/apple-clang-21-atos/long-name"),
+            fixture!("cxx/llvm-23-symbolizer/long-name"),
+            fixture!("cxx/linux-clang-18/long-name"),
+        ] {
+            let finding = names(report);
+            assert_eq!(finding.rejected_fields, []);
+            let name = finding.stack[0].function.as_deref().expect("a kept name");
+            assert!(name.starts_with("first_of(std::"), "{name}");
+            assert!(
+                (400..FUNCTION_BYTES).contains(&name.len()),
+                "{}",
+                name.len()
+            );
+            assert_eq!(functions(&finding.stack)[1], "main");
+            let location = finding.location.as_ref().unwrap();
+            assert_eq!(location.function.as_deref(), Some(name));
+            assert_eq!((location.file.as_str(), location.line), ("names.cpp", 64));
+            assert_eq!(
+                finding.fingerprint,
+                digest(&[
+                    FINGERPRINT_FORMAT,
+                    "AddressSanitizer",
+                    "heap-buffer-overflow",
+                    name,
+                    "main"
+                ])
+            );
+        }
+        // A name of more than three thousand bytes is beyond the bound and is
+        // dropped. Its frame still takes the first place of the identity,
+        // which is therefore not that of an overflow in `main` itself.
+        let main = Frame {
+            index: 0,
+            function: Some("main".into()),
+            file: Some("names.cpp".into()),
+            line: Some(100),
+            column: None,
+            scope: FrameScope::Project,
+        };
+        let in_main = fingerprint(Sanitizer::Address, "heap-buffer-overflow", &[main]);
+        assert_eq!(in_main, "fe52ff4bf5f6672a4e534244109ebc89");
+        for report in [
+            fixture!("cxx/apple-clang-21-atos/longer-name"),
+            fixture!("cxx/llvm-23-symbolizer/longer-name"),
+            fixture!("cxx/linux-clang-18/longer-name"),
+        ] {
+            let longest = report.lines().map(str::len).max().unwrap();
+            assert!((FUNCTION_BYTES..LINE_BYTES).contains(&longest), "{longest}");
+            let finding = names(report);
+            assert_eq!(finding.rejected_fields, [Field::Function]);
+            assert_eq!(functions(&finding.stack)[..2], ["-", "main"]);
+            assert!(finding.stack[0].in_project());
+            assert_eq!(finding.stack[0].line, Some(68));
+            assert_eq!(
+                finding.fingerprint,
+                digest(&[
+                    FINGERPRINT_FORMAT,
+                    "AddressSanitizer",
+                    "heap-buffer-overflow",
+                    UNNAMED,
+                    "main"
+                ])
+            );
+            assert_ne!(finding.fingerprint, in_main);
+            assert!(serde_json::to_string(&finding).unwrap().len() < 2048);
+            finding
+                .verify(&[PathBuf::from("names.cpp"), PathBuf::from("function.h")])
+                .unwrap();
+        }
+        // What stands for a dropped name can never be a name.
+        assert!(!function_name(UNNAMED) && !UNNAMED.is_empty() && !UNNAMED.contains('\0'));
+    }
+
+    #[test]
     fn function_names_follow_the_grammar() {
         // Spellings printed by Apple Clang 21 with atos, LLVM 23 and Linux
         // Clang 18 with llvm-symbolizer, for C and C++ programs.
@@ -1892,6 +2299,12 @@ mod tests {
             "Chr<(char)97>::get(int volatile*)",
             "Flag<true>::get(int volatile*)",
             "Neg<-1>::get(int volatile*)",
+            "lib::Shifted<(short)-1>::get(int const*)",
+            "non-virtual thunk to (anonymous namespace)::Both::last(int const*)",
+            "virtual thunk to (anonymous namespace)::Buffered::flush(int const*)",
+            "call(void (*)())",
+            "std::enable_if<is_invocable_r_v<int, main::$_0&, int>, int>::type std::__invoke_r<int, main::$_0&, int>(main::$_0&, int&&)",
+            "std::__1::__invoke_result_impl<void, main::$_0&, int>::type std::__1::__invoke[abi:nqe230103]<main::$_0&, int>(main::$_0&, int&&)",
             "outer::inner::Box<int, 4>::operator bool() const",
             "outer::inner::Box<int, 4>::operator[](unsigned long)",
             "outer::inner::Box<int, 4>::operator+=(outer::inner::Box<int, 4> const&)",
@@ -1938,6 +2351,16 @@ mod tests {
             "a+b(int)",
             "a=b",
             "x-1",
+            "f()-x",
+            "f() -x",
+            "non-virtual thunk to",
+            "non-virtual thunk to ",
+            "non-virtual thunk to main",
+            "virtual thunk to main",
+            "non-virtual  thunk to f()",
+            "non-virtual thunk to  f()",
+            "non-virtual note to f()",
+            "f() non-virtual thunk to g()",
             "f\tg",
             "f\ng",
             "f\u{1b}[31m",
@@ -2060,17 +2483,33 @@ mod tests {
             (&None, None)
         );
         assert_eq!(functions(&finding.related[0].frames), ["malloc", "-"]);
-        // The identity uses validated names only.
+        // The identity holds validated names only. The project frame whose
+        // name was dropped keeps its place in it, so the forged report does
+        // not pass for one whose top project frame is `main`.
         assert_eq!(
             finding.fingerprint,
             fingerprint(Sanitizer::Address, UNRECOGNIZED, &finding.stack)
+        );
+        assert_eq!(
+            finding.fingerprint,
+            digest(&[
+                FINGERPRINT_FORMAT,
+                "AddressSanitizer",
+                UNRECOGNIZED,
+                UNNAMED,
+                "main"
+            ])
         );
         let valid = parse_in(
             "==1==ERROR: AddressSanitizer: x\n    #0 0x1 in main /s/a.c:9:5\n\nSUMMARY: AddressSanitizer: please-report-no-errors",
             "/s",
             &["a.c"],
         );
-        assert_eq!(finding.fingerprint, valid[0].fingerprint);
+        assert_eq!(
+            valid[0].fingerprint,
+            digest(&[FINGERPRINT_FORMAT, "AddressSanitizer", UNRECOGNIZED, "main"])
+        );
+        assert_ne!(finding.fingerprint, valid[0].fingerprint);
         // No string of the finding holds any of the forged text.
         let structured = serde_json::to_string(finding).unwrap();
         for word in [
@@ -2110,12 +2549,42 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_weakness_must_agree_with_the_reported_access() {
+        let mut finding = one(fixture!("llvm-23-symbolizer/heap-overflow-read"));
+        let declared = [PathBuf::from("faults.c")];
+        finding.verify(&declared).unwrap();
+        assert_eq!(finding.cwe, Some(125));
+        finding.cwe = Some(122); // Valid for a write, impossible for this read.
+        assert!(finding.verify(&declared).is_err());
+    }
+
+    #[test]
+    fn a_located_opening_needs_a_real_line_and_uses_the_first_frames_function() {
+        let report = fixture!("llvm-23-symbolizer/signed-overflow");
+        let declared = [PathBuf::from("faults.c")];
+        let opening =
+            |line: u32| one(&report.replacen("faults.c:49:", &format!("faults.c:{line}:"), 1));
+        // A runtime may point at a line in an inlined function.
+        let mut finding = opening(48);
+        finding.verify(&declared).unwrap();
+        assert_eq!(finding.location.as_ref().unwrap().line, 48);
+        finding.location.as_mut().unwrap().function = Some("main".into());
+        assert!(finding.verify(&declared).is_err());
+        // Line zero in the opening is unknown. Use the first located frame.
+        let mut zero = opening(0);
+        assert_eq!(zero.location.as_ref().unwrap().line, 49);
+        zero.verify(&declared).unwrap();
+        zero.location.as_mut().unwrap().line = 0;
+        assert!(zero.verify(&declared).is_err());
+    }
+
+    #[test]
     fn saved_findings_are_checked_against_the_rules_they_were_made_under() {
         let declared = [PathBuf::from("faults.c")];
         let finding = one(fixture!("llvm-23-symbolizer/use-after-free"));
         finding.verify(&declared).unwrap();
         type Edit = fn(&mut Finding);
-        let edits: [(&str, Edit); 15] = [
+        let edits: &[(&str, Edit)] = &[
             ("kind", |f| f.kind = "resolved".into()),
             ("kind", |f| f.kind = "signed-integer-overflow".into()),
             ("kind", |f| f.kind = UNRECOGNIZED.into()),
@@ -2142,8 +2611,30 @@ mod tests {
             ("location", |f| {
                 f.location.as_mut().unwrap().function = Some("SYSTEM NOTE".into())
             }),
+            ("location", |f| f.location = None),
+            ("location", |f| {
+                f.location.as_mut().unwrap().line = 4_000_000
+            }),
+            ("location", |f| {
+                f.location.as_mut().unwrap().column = Some(7)
+            }),
+            ("location", |f| {
+                f.location.as_mut().unwrap().function = Some("main".into())
+            }),
+            ("stack", |f| f.stack[0].index = 4_000_000_000),
+            ("stack", |f| f.stack[0].line = Some(0)),
+            ("stack", |f| f.related[0].frames[1].line = Some(0)),
+            ("stack", |f| f.related[0].frames.clear()),
+            ("cwe", |f| f.cwe = Some(79)),
+            ("cwe", |f| f.cwe = None),
+            ("rejected_fields", |f| {
+                f.rejected_fields = vec![Field::File, Field::File]
+            }),
+            ("rejected_fields", |f| {
+                f.rejected_fields = vec![Field::File, Field::Function]
+            }),
             ("fingerprint", |f| {
-                f.stack[0].function = Some("renamed".into())
+                f.stack[1].function = Some("renamed".into())
             }),
         ];
         for (what, edit) in edits {
@@ -2269,6 +2760,86 @@ mod tests {
         assert!(parse_in("", "/s", &[]).is_empty());
     }
 
+    /// The most bytes one call of [`parse`] is given: the largest
+    /// `output_bytes` a target may set, which bounds the report files that
+    /// `instrument::observe` reads.
+    const LARGEST_REPORT: usize = 1024 * 1024;
+
+    /// A report of exactly [`LARGEST_REPORT`] bytes: an opening line, `line`
+    /// repeated, and a summary.
+    fn largest_report(line: &str) -> String {
+        let opening = "==1==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n";
+        let summary = "SUMMARY: AddressSanitizer: heap-buffer-overflow a.c:1 in f\n";
+        let room = LARGEST_REPORT - opening.len() - summary.len();
+        let mut report = String::with_capacity(LARGEST_REPORT);
+        report.push_str(opening);
+        report.push_str(&line.repeat(room / line.len()));
+        report.push_str(&" ".repeat(room % line.len()));
+        report.push_str(summary);
+        assert_eq!(report.len(), LARGEST_REPORT);
+        report
+    }
+
+    #[test]
+    fn the_largest_report_is_parsed_in_time_linear_in_its_size() {
+        // A frame line of the longest length that is examined, filled so that
+        // a step which looks for a boundary inside a line finds as many
+        // candidates as the line can hold.
+        let frame = |fill: &str, end: &str| {
+            let head = "    #0 0x1 in f";
+            let count = (LINE_BYTES - 1 - head.len() - end.len()) / fill.len();
+            format!("{head}{}{end}\n", fill.repeat(count))
+        };
+        let half = (LINE_BYTES - 32) / 4;
+        let shapes = [
+            // 24 s before the module group was found with one scan.
+            ("groups left open", frame(" (", ")")),
+            (
+                "nested groups",
+                format!("    #0 0x1 in f{}{}\n", " (".repeat(half), ")".repeat(half)),
+            ),
+            ("closed groups", frame(" (m+0x1)", "")),
+            ("groups never opened", frame(" )", "")),
+            ("build identifiers", frame(" (BuildId: 1f)", "")),
+            ("almost a declared file", frame(" a.cx", "")),
+            ("a declared file again and again", frame(" a.c", "")),
+            ("paths", frame(" /", "")),
+            ("snapshot paths", frame(" /s/", "")),
+            ("colons", frame(":1", "")),
+            ("quoted words", frame("'a'", " a.c:1")),
+            (
+                "operator symbols",
+                format!(
+                    "    #0 0x1 in operator{} a.c:1\n",
+                    "+".repeat(FUNCTION_BYTES - "operator".len())
+                ),
+            ),
+            ("short frames", "    #0 0x1 in f a.c:1\n".to_string()),
+            ("short lines", "x\n".to_string()),
+            (
+                "reports that never end",
+                "==1==ERROR: AddressSanitizer: x\n".to_string(),
+            ),
+        ];
+        // As many declared files as a target may have, with spaces in their names.
+        let mut files: Vec<String> = (1..256).map(|n| format!("src/unit {n} of 255.c")).collect();
+        files.push("a.c".into());
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        // In an unoptimized build on the machine this was written on, the
+        // slowest shape takes a third of a second. The first one took 21
+        // seconds while a line was scanned once for every group it holds.
+        let limit = std::time::Duration::from_secs(10);
+        for (shape, line) in shapes {
+            let report = largest_report(&line);
+            let started = std::time::Instant::now();
+            let findings = parse_in(&report, "/s", &files);
+            let took = started.elapsed();
+            assert!(took < limit, "{shape}: {took:?}");
+            assert_eq!(findings.len(), 1, "{shape}");
+            assert!(findings[0].stack.len() <= STACK_FRAMES, "{shape}");
+        }
+    }
+
     #[test]
     fn fingerprint_follows_its_published_format() {
         let frame = |function: Option<&str>, in_project: bool| Frame {
@@ -2283,21 +2854,16 @@ mod tests {
                 FrameScope::OutsideProject
             },
         };
-        let expect = |parts: &[&str]| -> String {
-            Sha256::digest(parts.join("\0"))[..16]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
-        };
+        let expect = digest;
         let stack = [
             frame(Some("free"), false),
             frame(Some("release"), true),
-            frame(None, true),
             frame(Some("worker"), true),
             frame(Some("main"), true),
+            frame(Some("caller"), true),
             frame(Some("start"), false),
         ];
-        // Top three named project frames; the runtime's frames are skipped.
+        // The top three project frames; the runtime's frames are skipped.
         assert_eq!(
             fingerprint(Sanitizer::Address, "double-free", &stack),
             expect(&[
@@ -2308,6 +2874,45 @@ mod tests {
                 "worker",
                 "main"
             ])
+        );
+        // A project frame without a name keeps its place: the identity does
+        // not move on to the frames below it.
+        let dropped = [
+            frame(Some("free"), false),
+            frame(Some("release"), true),
+            frame(None, true),
+            frame(Some("worker"), true),
+            frame(Some("main"), true),
+        ];
+        assert_eq!(
+            fingerprint(Sanitizer::Address, "double-free", &dropped),
+            expect(&[
+                "boundscope.finding.v1",
+                "AddressSanitizer",
+                "double-free",
+                "release",
+                "?",
+                "worker"
+            ])
+        );
+        // Nor to the runtime's frames when no project frame has a name.
+        let unnamed = [
+            frame(Some("free"), false),
+            frame(None, true),
+            frame(Some("start"), false),
+        ];
+        assert_eq!(
+            fingerprint(Sanitizer::Address, "double-free", &unnamed),
+            expect(&[
+                "boundscope.finding.v1",
+                "AddressSanitizer",
+                "double-free",
+                "?"
+            ])
+        );
+        assert_ne!(
+            fingerprint(Sanitizer::Address, "double-free", &unnamed),
+            fingerprint(Sanitizer::Address, "double-free", &[])
         );
         // No project frame: the top three named frames overall.
         let foreign = [

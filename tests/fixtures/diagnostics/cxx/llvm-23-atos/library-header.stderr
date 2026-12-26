@@ -1,0 +1,52 @@
+=================================================================
+==36963==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000c0 at pc 0x00010429d000 bp 0x00016bb671d0 sp 0x00016bb671c8
+READ of size 4 at 0x6020000000c0 thread T0
+    #0 0x00010429cffc in main::$_0::operator()(int) const names.cpp:102
+    #1 0x00010429cffc in std::__1::__invoke_result_impl<void, main::$_0&, int>::type std::__1::__invoke[abi:nqe230103]<main::$_0&, int>(main::$_0&, int&&) invoke.h:90
+    #2 0x00010429cffc in int std::__1::__invoke_void_return_wrapper<int, false>::__call[abi:nqe230103]<main::$_0&, int>(main::$_0&, int&&) invoke.h:342
+    #3 0x00010429cffc in int std::__1::__invoke_r[abi:nqe230103]<int, main::$_0&, int>(main::$_0&, int&&) invoke.h:356
+    #4 0x00010429cffc in std::__1::__function::__func<main::$_0, int (int)>::operator()[abi:nqe230103](int&&) function.h:177
+    #5 0x00010429d3ec in std::__1::__function::__value_func<int (int)>::operator()[abi:nqe230103](int&&) const function.h:278
+    #6 0x000104298edc in std::__1::function<int (int)>::operator()[abi:nqe230103](int) const function.h:763
+    #7 0x000104298edc in main names.cpp:103
+    #8 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x6020000000c0 is located 0 bytes after 16-byte region [0x6020000000b0,0x6020000000c0)
+allocated by thread T0 here:
+    #0 0x000104a65570 in _Znam+0x6c (libclang_rt.asan_osx_dynamic.dylib:arm64+0x65570)
+    #1 0x000104298a08 in main names.cpp:85
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow names.cpp:102 in main::$_0::operator()(int) const
+Shadow bytes around the buggy address:
+  0x601ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x602000000000: fa fa fd fa fa fa fd fd fa fa fd fd fa fa 02 fa
+=>0x602000000080: fa fa 00 00 fa fa 00 00[fa]fa fa fa fa fa fa fa
+  0x602000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==36963==ABORTING

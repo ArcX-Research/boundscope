@@ -1,0 +1,19 @@
+=================================================================
+==36589==ERROR: AddressSanitizer: ABRT on unknown address 0x000184cda5e8 (pc 0x000184cda5e8 bp 0x00016f223190 sp 0x00016f223170 T0)
+    #0 0x000184cda5e8 in __pthread_kill (/usr/lib/system/libsystem_kernel.dylib:arm64e+0x95e8)
+    #1 0x000184c1c640  (/usr/lib/system/libsystem_c.dylib:arm64e+0x78640)
+    #2 0x000100bdcae4 in main /fixture/evidence staging/project/names.cpp:109:9
+    #3 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+==36589==Register values:
+ x[0] = 0x0000000000000000   x[1] = 0x0000000000000000   x[2] = 0x0000000000000000   x[3] = 0x0000000000000000  
+ x[4] = 0x000000802de63880   x[5] = 0x0000000000000000   x[6] = 0x0000000000000000   x[7] = 0x0000000000000001  
+ x[8] = 0x43ec8cafcaa1d3db   x[9] = 0x43ec8cae3a500e5b  x[10] = 0x000000802de64637  x[11] = 0x000000002de44637  
+x[12] = 0x000000002de44637  x[13] = 0x0000000000000000  x[14] = 0x0000000000000000  x[15] = 0x0000000000000000  
+x[16] = 0x0000000000000148  x[17] = 0x00000001f255b088  x[18] = 0x0000000000000000  x[19] = 0x0000000000000006  
+x[20] = 0x0000000000000103  x[21] = 0x00000001f0f1de60  x[22] = 0x00006020000000b0  x[23] = 0x0000000000000002  
+x[24] = 0x000000016f223a8b  x[25] = 0x0000000102a30000  x[26] = 0x0000008000020000  x[27] = 0x0000000000000000  
+x[28] = 0x0000000000000000     fp = 0x000000016f223190     lr = 0x0000000184d158d8     sp = 0x000000016f223170  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (/usr/lib/system/libsystem_kernel.dylib:arm64e+0x95e8) in __pthread_kill
+==36589==ABORTING
