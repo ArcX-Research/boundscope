@@ -379,11 +379,7 @@ fn established((run, case): Side<'_>) -> bool {
         .is_some_and(|controls| controls.status == ControlStatus::Verified);
     verified
         && case.is_some_and(|case| {
-            case.status.observed()
-                && case
-                    .findings
-                    .iter()
-                    .all(|finding| finding.stack.iter().any(|frame| frame.in_project()))
+            case.status.observed() && case.findings.iter().all(Finding::in_project)
         })
 }
 
