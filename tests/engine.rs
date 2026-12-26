@@ -80,6 +80,23 @@ fn real_sanitizers_distinguish_controls_and_both_error_families() {
     }
     assert_eq!(fixture.store().load(&report.id).unwrap().id, report.id);
     assert_eq!(fixture.store().list(20).unwrap().len(), 1);
+    // The compiler is identified by the driver it runs, which the registered
+    // path may only forward to, and by what that driver says it targets.
+    let compiler = &report.definition.toolchain.compiler;
+    assert_eq!(compiler.path, common::compiler());
+    assert!(compiler.resolved_path.is_absolute() && compiler.resolved_path.is_file());
+    assert!(compiler.resource_dir.is_absolute());
+    assert!(compiler.version.to_lowercase().contains("clang"));
+    assert!(
+        compiler
+            .version
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+    );
+    assert!(compiler.target.contains('-'), "{}", compiler.target);
+    for digest in [&compiler.sha256, &compiler.resolved_sha256] {
+        assert!(digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
     let trace = trace::load(fixture.store(), &report.id).unwrap();
     assert_eq!(report.trace_id, report.id);
     assert_eq!(trace.state, "report_saved");
