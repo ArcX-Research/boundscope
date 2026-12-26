@@ -645,6 +645,13 @@ int main(int argc, char **argv) {
             reports = [p for p in self.store.glob("*/report.json") if re.fullmatch(r"[0-9a-f]{32}", p.parent.name)]
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
+        # Publication comes before the final trace event and workspace
+        # teardown. The lock name is removed only after both complete.
+        lock = self.store / "locks" / (reports[0].parent.name + ".lock")
+        while lock.exists():
+            self.assertLess(time.monotonic(), until, "cancelled run did not finish cleanup")
+            time.sleep(0.02)
+        self.assertEqual(len(reports), 1)
         report = json.loads(reports[0].read_text())
         self.assertEqual(report["execution"], "cancelled")
         self.assertEqual(report["outcome"], "incomplete")
