@@ -511,17 +511,20 @@ class Interfaces(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux subreaper")
     def test_idle_mcp_collects_a_late_helper_without_another_request(self):
+        release = self.root / "release"
+        self.document["targets"][0]["cases"][0]["args"] = [str(release)]
+        self.save_config()
         (self.root / "cases.c").write_text("""#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <unistd.h>
-int main(void) {
+int main(int argc, char **argv) {
     int ready[2];
     if (pipe(ready)) return 1;
     pid_t child = fork();
     if (child < 0) return 2;
     if (!child) {
         if (setsid() < 0 || write(ready[1], "x", 1) != 1) _exit(3);
-        sleep(2);
+        for (int i = 0; i < 15 && access(argv[1], F_OK); i++) sleep(1);
         _exit(0);
     }
     close(ready[1]);
@@ -539,6 +542,8 @@ int main(void) {
         self.assertEqual(summary["profiles"][0]["cases"][0]["status"], "descendants_escaped")
         path = self.store / summary["id"] / "streams/asan-ubsan/cases/safe.stdout"
         child = int(path.read_text().strip())
+        self.assertTrue(Path(f"/proc/{child}").exists())
+        release.touch()
         until = time.monotonic() + 10
         while Path(f"/proc/{child}").exists():
             self.assertIsNone(session.process.poll())

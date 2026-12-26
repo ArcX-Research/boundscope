@@ -494,19 +494,22 @@ extension again when polling `tasks/get`. Another server process using the
 same store can read the status. Only the owner can handle `tasks/cancel`.
 Closing the owning process stops the work. A completed task can contain a
 tool error or incomplete check. Always inspect its result.
+Cancellation requests are best effort. Once execution ends, verification
+and publication can finish even if a cancellation is acknowledged.
 
 ## Important limits
 
 Run trusted code: programs use your account's permissions and are **not sandboxed**.
 A clean result covers only the tested inputs, not every possible memory error.
 
-Boundscope starts each process in a separate group. It stops the direct child
-and group on cancellation, timeout or excess output. A helper still holding
+Boundscope starts each process in a separate group. It signals the direct
+child and group on cancellation, timeout or excess output. A helper still holding
 the inherited lifetime descriptor after group shutdown, or a group still
 present after cleanup, produces an incomplete observation. Check
-`descendants_escaped` before retrying. A detached helper can survive and a
-helper that closes inherited descriptors and leaves the group can go
-undetected. Linux CLI and MCP processes also request termination of their
+`descendants_escaped` before retrying. A helper can survive if it leaves the group or
+closes its descriptors before the leader is reaped. After that point
+Boundscope never signals a potentially reused process ID. A helper that
+both leaves the group and closes inherited descriptors can go undetected. Linux CLI and MCP processes also request termination of their
 direct child on supervisor death. This does not cover grandchildren or
 abrupt supervisor death on macOS.
 

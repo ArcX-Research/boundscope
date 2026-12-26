@@ -280,6 +280,17 @@ impl ChildGroup {
     }
 }
 
+// After the leader exits, macOS can report EPERM for a zombie-only group.
+// Do not claim that helpers were stopped without a successful signal.
+// Preserve the original stop reason for cancellation, timeout and output
+// limits. Those remain true even if no live process received a signal.
+fn after_group_stop(reason: Termination, signalled: bool) -> Termination {
+    match (reason, signalled) {
+        (Termination::DescendantsTerminated, false) => Termination::DescendantsEscaped,
+        _ => reason,
+    }
+}
+
 impl Drop for ChildGroup {
     fn drop(&mut self) {
         if !self.cleaned {
@@ -561,16 +572,7 @@ pub fn run(invocation: Invocation<'_>, cancelled: &AtomicBool) -> Result<Finishe
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
-                // EPERM is possible with only the unreaped leader left
-                // in the group on macOS. If the lifetime channel is still
-                // open we cannot establish termination of the helper.
-                if group.kill_group().is_err() {
-                    if !closed && termination == Termination::DescendantsTerminated {
-                        termination = Termination::DescendantsEscaped;
-                    } else {
-                        termination = Termination::SupervisorError;
-                    }
-                }
+                termination = after_group_stop(termination, matches!(group.kill_group(), Ok(true)));
                 break;
             }
             status = group.reap()?;
@@ -658,6 +660,22 @@ impl ProcessResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_group_cannot_erase_a_capture_limit_or_confirm_cleanup() {
+        use Termination::*;
+        for reason in [OutputLimit, TimedOut, Cancelled, OutputIncomplete] {
+            assert_eq!(after_group_stop(reason, false), reason);
+        }
+        assert_eq!(
+            after_group_stop(DescendantsTerminated, false),
+            DescendantsEscaped
+        );
+        assert_eq!(
+            after_group_stop(DescendantsTerminated, true),
+            DescendantsTerminated
+        );
+    }
 
     #[test]
     fn observing_exit_leaves_the_leader_waitable_until_cleanup() {
