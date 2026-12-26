@@ -236,18 +236,17 @@ pub(super) fn page(value: &mut Value, key: &str, offset: usize) -> Result<()> {
 }
 
 pub(super) fn targets(engine: &Engine, offset: usize) -> Result<Value> {
-    let mut list = engine.list_targets()?;
-    for target in list["targets"].as_array_mut().ok_or(INVALID)? {
-        if let Some(cases) = target["cases"].as_array_mut() {
-            for case in cases {
-                for key in ["stdin", "stdin_base64", "stdin_file"] {
-                    if let Some(input) = case.get_mut(key) {
-                        *input = json!({"omitted":true});
-                    }
-                }
-            }
-        }
-    }
+    let catalog = crate::config::Catalog::load(&engine.config)?;
+    let targets:Vec<_> = catalog.targets.iter().map(|target| {
+        let cases:Vec<_> = target.cases.iter().map(|case| json!({
+            "id":case.id,"argument_count":case.args.len(),
+            "input":if case.stdin_file.is_some() {"file"} else if case.stdin_base64.is_some() {"base64"} else if !case.stdin.is_empty() {"text"} else {"empty"}
+        })).collect();
+        json!({"id":target.id,"kind":target.kind,"language":target.language,"standard":target.standard(),
+            "profiles":target.profiles,"optional_profiles":target.optional_profiles,
+            "cases":cases,"source_count":target.sources.len(),"limits":target.limits})
+    }).collect();
+    let mut list = json!({"targets":targets,"isolation":catalog.isolation});
     page(&mut list, "targets", offset)?;
     Ok(list)
 }
@@ -296,8 +295,27 @@ impl Inspect {
                 let mut value = json!({"id":id,"schema":report.schema,"target":report.definition.target.id,
                     "trace_id":report.trace_id,"outcome":report.outcome,"execution":report.execution,
                     "definition_sha256":report.definition_sha256,"comparison":report.comparison,
+                    "files":report.files,
                     "evidence":report.evidence,"limitations":report.limitations});
                 annotate(&mut value);
+                // The build record contains command-line arguments with
+                // host paths. Use the same allowlist for both build kinds.
+                if let Some(profiles) = value
+                    .pointer_mut("/evidence/profiles")
+                    .and_then(Value::as_array_mut)
+                {
+                    for profile in profiles {
+                        for path in ["/build", "/controls/build"] {
+                            if let Some(build) =
+                                profile.pointer_mut(path).and_then(Value::as_object_mut)
+                            {
+                                build.retain(|key, _| {
+                                    matches!(key.as_str(), "process" | "streams" | "program_sha256")
+                                });
+                            }
+                        }
+                    }
+                }
                 if let Some(case) = self.case {
                     if !report.definition.target.cases.iter().any(|c| c.id == case) {
                         return Err(INVALID.into());
@@ -313,6 +331,9 @@ impl Inspect {
                             }
                         }
                     }
+                    // In a case view the records already identify its
+                    // streams. The store verified the complete manifest.
+                    value.as_object_mut().unwrap().remove("files");
                     value["case_filter"] = json!(case);
                 }
                 Ok(value)

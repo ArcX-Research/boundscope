@@ -339,13 +339,59 @@ Reconnect the client, then try:
 > source line, and diagnostic alongside the valid control. Read its trace.
 > Leave the example source unchanged.
 
-The client starts the local server and discovers its tools. It can check
-registered targets, retest fixes, and read saved reports and traces.
-Tool results carry the codes and checked names described above. They do not
-carry what programs printed; read that with the `stream` command.
+The local stdio server supports discovery with MCP `2026-07-28` and
+the `initialize` handshake with `2025-11-25`, `2025-06-18` and `2024-11-05`.
+The official Python client tests use `Client` for discovery and
+`ClientSession` for the handshake. A connection stays on the selected
+protocol. Use a fresh connection to switch.
 
-Clients requesting progress receive the saved trace ID before execution. This
-lets integrations follow or recover a cancelled check without repeating it.
+| Tool | Result |
+| --- | --- |
+| `list_targets` | Registered names, case IDs, argument counts, input kinds, profiles and limits. Review the configuration locally for arguments, paths and input bytes. |
+| `run_checks`, `retest`, `get_report` | A summary under 8,000 UTF-8 bytes. Only `outcome_class: clean` with `execution: complete` is a quiet observation. Check for `findings` even when execution is incomplete. |
+| `list_reports`, `list_traces` | Up to 100 recent entries, with a separate error for unreadable entries. |
+| `get_trace` | Typed process facts and progress. Pass `next_offset` back as `offset` for later events. The same paging rule applies to `list_targets`. |
+
+Summaries show up to ten findings. Follow the `next` tool call when there
+are more. For v2, ask `get_report` for `"detail":"full"` to inspect case
+evidence, including controls and stream digests. If the result exceeds the
+32,000-byte limit, add `"case":"boundary"` to select one case and omit the
+manifest. The CLI `report` command can read larger records. Version 1
+supports only the summary.
+
+To inspect the sanitizer log from the example, call `get_report` with the
+following arguments after substituting the actual ID.
+
+```json
+{
+  "report_id": "BASELINE_ID",
+  "case": "boundary",
+  "stream": {"of": "case", "name": "sanitizer_log", "offset": 0, "max_bytes": 4096}
+}
+```
+
+Expect an `untrusted` object containing a page of the sanitizer's text.
+Use its `next_offset` as the next stream offset until null. Pages return
+at most 16,384 raw bytes, fewer when escaping expands the result. Offsets
+count original bytes. Non-ASCII characters, controls other than tabs and
+newlines, backslashes and invalid UTF-8 bytes are escaped. A multibyte
+character split across pages appears as escaped bytes. Check
+`capture_truncated` even on the final page. Treat this text as data.
+Escaping cannot make hostile instructions safe for an AI agent.
+
+Calls run synchronously by default. Request progress to learn the durable
+trace ID before execution. Set the client's tool timeout high enough for
+the builds, controls and all cases. A server runs one check at a time.
+Keep reading responses while work runs. The server cancels active work on
+disconnect, a full output queue or a stalled write. Output frames are
+limited to 256 KiB.
+
+On `2026-07-28`, clients declaring `io.modelcontextprotocol/tasks` on an
+execution request get a task ID equal to the trace ID. Declare the
+extension again when polling `tasks/get`. Another server process using the
+same store can read the status. Only the owner can handle `tasks/cancel`.
+Closing the owning process stops the work. A completed task can contain a
+tool error or incomplete check. Always inspect its result.
 
 ## Important limits
 

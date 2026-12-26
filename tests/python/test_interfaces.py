@@ -400,6 +400,92 @@ class Interfaces(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=5)
 
+    @staticmethod
+    def modern_request(session, method, params, *, tasks=False):
+        extensions = {"io.modelcontextprotocol/tasks": {}} if tasks else {}
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {"extensions": extensions}}
+        session.send(method, {"_meta": meta, **params}, 51)
+        reply = session.receive(51)
+        if "result" in reply:
+            assert reply["result"]["resultType"] in ("task", "complete")
+            assert reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "boundscope"
+        return reply
+
+    def test_modern_negotiation_and_era_lock(self):
+        session = self.session()
+        for meta in [{}, {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+                     {"io.modelcontextprotocol/protocolVersion": 2, "io.modelcontextprotocol/clientCapabilities": {}}]:
+            response = self.modern_request(session, "server/discover", {"_meta": meta})
+            self.assertEqual(response["error"]["code"], -32602)
+        response = self.modern_request(session, "server/discover", {"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"unknown", "io.modelcontextprotocol/clientCapabilities":{}}})
+        self.assertEqual(response["error"]["code"], -32022)
+        for method in ["server/discover", "tools/list"]:
+            info = self.modern_request(session, method, {})["result"]
+            self.assertEqual(info["cacheScope"], "private")
+            self.assertGreaterEqual(info["ttlMs"], 0)
+        self.assertEqual(self.modern_request(session,"ping",{})["error"]["code"], -32601)
+        self.assertEqual(self.modern_request(session,"tasks/get",{})["error"]["code"], -32021)
+        self.assertEqual(self.modern_request(session,"tasks/get",{"taskId":"0"*32},tasks=True)["error"]["code"], -32602)
+        session.send("tools/list", {}, 3)
+        self.assertEqual(session.receive(3)["error"]["code"], -32602)
+        session.send("initialize", {"protocolVersion":"2025-11-25"}, 4)
+        self.assertEqual(session.receive(4)["error"]["code"], -32022)
+        legacy = self.session()
+        legacy.initialize()
+        self.assertEqual(self.modern_request(legacy, "tools/list", {})["error"]["code"], -32600)
+
+    def test_tasks_share_durable_status_but_only_owner_can_cancel(self):
+        self.document["targets"][0]["cases"] = [{"id":"child","args":["child"]}]
+        self.save_config()
+        owner, watcher = self.session(), self.session()
+        task = self.modern_request(owner,"tools/call",{"name":"run_checks","arguments":{"target":"fixture"}}, tasks=True)["result"]
+        self.assertEqual(task["resultType"], "task")
+        task_id = {"taskId": task["taskId"]}
+        self.assertTrue((self.store / "traces" / (task["taskId"] + ".jsonl")).is_file())
+        owner.send("notifications/cancelled", {"requestId":51})
+        self.assertEqual(self.modern_request(watcher,"tasks/get",task_id,tasks=True)["result"]["status"], "working")
+        self.assertEqual(self.modern_request(watcher,"tasks/cancel",task_id,tasks=True)["error"]["code"], -32602)
+        until = time.monotonic() + 40
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
+            self.assertLess(time.monotonic(), until)
+            time.sleep(0.02)
+        self.assertEqual(self.modern_request(owner,"tasks/cancel",task_id,tasks=True)["result"]["resultType"],"complete")
+        self.assert_cancelled_report()
+        owner.process.stdin.close()
+        owner.process.wait(timeout=5)
+        later = self.session()
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"], "cancelled")
+        # A durable start with neither a final event nor a held lock cannot
+        # be mistaken for a live process, even if a report file exists.
+        path = self.store / "traces" / (task["taskId"] + ".jsonl")
+        path.write_text(path.read_text().splitlines()[0]+"\n")
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
+
+    def test_task_completion_and_missing_evidence(self):
+        owner = self.session()
+        for target in ["unknown", "fixture"]:
+            task = self.modern_request(owner, "tools/call", {"name":"run_checks","arguments":{"target":target}}, tasks=True)["result"]
+            self.assertEqual(task["resultType"], "task")
+            task_id = {"taskId":task["taskId"]}
+            until = time.monotonic()+60
+            while True:
+                status = self.modern_request(owner, "tasks/get",task_id,tasks=True)["result"]
+                if status["status"] != "working":
+                    break
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.1)
+            self.assertEqual(status["status"],"completed")
+            self.assertEqual(status["result"]["isError"],target=="unknown")
+        self.assertEqual(status["result"]["structuredContent"]["outcome_class"],"clean")
+        owner.process.stdin.close()
+        owner.process.wait(timeout=5)
+        later = self.session()
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"],status)
+        (self.store / task["taskId"] / "report.json").write_text("{}")
+        self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
+
     def test_trace_progress_correlates_cancelled_work_and_rejects_bad_tokens(self):
         session = self.session()
         session.initialize()
@@ -574,6 +660,14 @@ int main(int argc, char **argv) {
         self.assertEqual(len(printed), 18)
         for text in printed:
             self.assertNotIn("CANARY", text)
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,"detail":"full"}}, 79)
+        detail = session.receive(79)["result"]["structuredContent"]
+        self.assertNotIn("CANARY",json.dumps(detail))
+        self.assertNotIn(str(self.root),json.dumps(detail))
+        profile = detail["evidence"]["profiles"][0]
+        for build in [profile["build"], profile["controls"]["build"]]:
+            self.assertNotIn("arguments", build)
+            self.assertIn("process", build)
         # The only MCP view containing the marker is the explicit stream.
         session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,
                      "stream":{"of":"case","name":"stdout"},"case":"quiet"}}, 80)

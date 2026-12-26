@@ -22,6 +22,7 @@ struct Message {
 
 #[derive(Clone)]
 pub(super) struct Output {
+    pub modern: bool,
     queue: mpsc::SyncSender<Message>,
     writing: Arc<Mutex<Option<Instant>>>,
 }
@@ -49,7 +50,14 @@ impl Output {
             }
             Ok(())
         });
-        Ok((Self { queue, writing }, writer))
+        Ok((
+            Self {
+                queue,
+                writing,
+                modern: false,
+            },
+            writer,
+        ))
     }
 
     pub fn check(&self) -> Result<()> {
