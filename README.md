@@ -496,6 +496,29 @@ of at most 1,024 printable ASCII bytes. Both must exist during the check.
 The store path must not contain `%`, control characters, or both kinds of
 quotation mark: the sanitizer runtimes could not be given such a path safely.
 
+## Exercise a scripted AI agent workflow
+
+Build the debug binaries, then run the evaluation in a Python environment
+with the official client installed.
+
+```sh
+python3 -m pip install -r tests/python/requirements.txt
+python3 tests/agent_evals/run.py
+```
+
+Three scripted clients share a disposable project and evidence store. They
+check a synthetic C program that records readings in four slots, inspect the
+overflow on channel 4, edit a copy and retest it. The evaluator reads both
+saved reports again and checks the definition, baseline link, harness,
+catalog and expected output digests. No model account or network is needed
+to run the evaluation.
+
+Expect `repair` to return `replay_silent` and `shortcut` to return
+`behavior_changed`. Both edits quiet the sanitizer. The shortcut also drops
+valid readings. Use `--all` to exercise a recurring finding, a build failure,
+a timeout and changes to the harness and catalog. An unexpected result
+fails the evaluation. These checks cover only the four registered inputs.
+
 ## Development
 
 Run the tests, including real Clang builds:
