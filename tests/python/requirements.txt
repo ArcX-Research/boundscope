@@ -1,2 +1,4 @@
 # Test-only official MCP SDK; the binaries do not depend on Python.
-mcp==2.2.0
+mcp==2.4.1
+# SARIF export tests validate against the checked-in OASIS schema.
+jsonschema==4.26.0
