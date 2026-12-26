@@ -1,6 +1,6 @@
 use boundscope::{
     Result,
-    engine::{self, Engine},
+    engine::{self, Engine, Request},
     export,
     instrument::Profile,
     report::Store,
@@ -10,7 +10,7 @@ use boundscope::{
 use clap::{Args as Arguments, Parser, Subcommand};
 use std::{
     io::{IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -24,6 +24,9 @@ struct Args {
     config: PathBuf,
     #[arg(long, default_value = "local/reports", global = true)]
     store: PathBuf,
+    /// Print JSON results on one line. Raw streams retain their exact bytes.
+    #[arg(long, global = true)]
+    compact: bool,
     #[command(subcommand)]
     command: Action,
 }
@@ -35,11 +38,21 @@ enum Action {
     /// Verify the registered instrumentation with built-in controls only.
     Doctor,
     /// Compile and run a trusted registered target under its sanitizer profiles.
-    Check { target: String },
+    Check {
+        target: String,
+        /// Publish the trace ID in a new file before execution.
+        #[arg(long)]
+        trace_id_file: Option<PathBuf>,
+    },
     /// Analyze a registered target's source without executing it.
     Analyze { target: String },
     /// Run the original definition against current source; preserve the baseline.
-    Retest { report_id: String },
+    Retest {
+        report_id: String,
+        /// Publish the trace ID in a new file before execution.
+        #[arg(long)]
+        trace_id_file: Option<PathBuf>,
+    },
     /// Inspect a saved report and verify its source/input fingerprints.
     Report { report_id: String },
     /// Check saved evidence offline. Exit 0 means consistent, even for a finding.
@@ -175,6 +188,41 @@ fn stream(
     }
 }
 
+fn announce(store: &Store, path: Option<&Path>, id: &str) -> Result<()> {
+    let published = path.map_or(Ok(()), |path| publish_trace_id(store, path, id));
+    diagnostic(&format!("boundscope: trace {id}\n"));
+    published
+}
+
+fn publish_trace_id(store: &Store, path: &Path, id: &str) -> Result<()> {
+    // Path::file_name normalizes a trailing slash or dot component. Neither
+    // spelling can be opened as a regular file at the requested path.
+    let literal = path.as_os_str().as_encoded_bytes();
+    if literal.ends_with(b"/") || literal.ends_with(b"/.") {
+        return Err("invalid trace ID file name".into());
+    }
+    let name = path.file_name().ok_or("invalid trace ID file name")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|_| "cannot open trace ID directory")?;
+    if parent.starts_with(&store.root) {
+        return Err("choose a trace ID file outside the evidence store".into());
+    }
+    // Publish the complete line with exclusive creation. A reader must
+    // never see a partially written ID or have an existing file replaced.
+    let mut file =
+        tempfile::NamedTempFile::new_in(&parent).map_err(|_| "cannot create trace ID file")?;
+    writeln!(file, "{id}")
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| "cannot write trace ID file")?;
+    file.persist_noclobber(parent.join(name))
+        .map_err(|_| "cannot publish trace ID file at a new path")?;
+    Ok(())
+}
+
 /// Run one command. Commands that only read open an existing store and never
 /// create one; commands that execute create it.
 fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
@@ -233,20 +281,28 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
             serde_json::json!({"reports": Store::open(&args.store)?.list(limit)?}),
             0,
         ),
-        Action::Check { target } => {
-            eprintln!(
-                "Building and checking the registered target; Ctrl-C cancels the active process group."
-            );
-            let report = Engine::new(args.config, args.store)?.check(&target, cancel)?;
+        Action::Check {
+            target,
+            trace_id_file,
+        } => {
+            let engine = Engine::new(args.config, args.store)?;
+            let report = engine.execute(&Request::Check { target }, cancel, &mut |id| {
+                announce(&engine.store, trace_id_file.as_deref(), id)
+            })?;
             (report.summary(), report.outcome.exit_code())
         }
         Action::Analyze { target } => {
             let report = Engine::new(args.config, args.store)?.analyze(&target, cancel)?;
             (report.summary(), report.outcome.exit_code())
         }
-        Action::Retest { report_id } => {
-            eprintln!("Retesting against current source; the baseline stays unchanged.");
-            let report = Engine::new(args.config, args.store)?.retest(&report_id, cancel)?;
+        Action::Retest {
+            report_id,
+            trace_id_file,
+        } => {
+            let engine = Engine::new(args.config, args.store)?;
+            let report = engine.execute(&Request::Retest { report_id }, cancel, &mut |id| {
+                announce(&engine.store, trace_id_file.as_deref(), id)
+            })?;
             (report.summary(), report.outcome.exit_code())
         }
     };
@@ -296,10 +352,12 @@ fn main() {
             std::process::exit(2);
         }
     }
+    let compact = args.compact;
     let exit = match execute(args, &cancel) {
         Ok((printed, code)) => {
             let mut out = std::io::stdout().lock();
             let written = match printed {
+                Printed::Json(value) if compact => writeln!(out, "{value}"),
                 Printed::Json(value) => {
                     let text =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());

@@ -156,6 +156,30 @@ target/debug/boundscope \
 
 Expect both cases to finish cleanly and exit code **0**.
 
+## Follow an unattended check
+
+Use a fresh path for the trace ID in an existing directory outside the
+evidence store. For example, run this on a fresh copy of the buffer example.
+
+```sh
+target/debug/boundscope --compact --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports check buffer-demo \
+  --trace-id-file build/readme-demo/check.id
+target/debug/boundscope --store build/readme-demo/reports \
+  trace "$(cat build/readme-demo/check.id)"
+```
+
+Expect exit **1** for the example finding and **0** for reading the trace.
+Both `check` and `retest` announce `boundscope: trace ID` on standard error
+when a trace starts. With `--trace-id-file`, Boundscope publishes the same
+32-character ID and a newline before calling the compiler. An existing file
+or an unwritable path stops the request before execution. Never reuse a
+previous ID file for another attempt. A trace can exist even when no report
+was saved. Check its state before asking for a report.
+
+`--compact` writes JSON results on one line. Raw stream output keeps its
+usual byte and terminal handling.
+
 ## Read the evidence
 
 The full report holds the definition that was executed, the identity of the
