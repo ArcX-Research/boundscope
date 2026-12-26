@@ -12,6 +12,7 @@ import unittest
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from jsonschema import Draft202012Validator, ValidationError
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +29,12 @@ def pae(media_type, body):
 
 
 class Attest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        schema = json.loads((ROOT / "schemas/statement-v1.json").read_bytes())
+        Draft202012Validator.check_schema(schema)
+        cls.validator = Draft202012Validator(schema)
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=ROOT / "target")
         self.addCleanup(scratch.cleanup)
@@ -89,6 +96,7 @@ class Attest(unittest.TestCase):
         key.verify(b64decode(signature["sig"], validate=True), pae(PAYLOAD_TYPE, body))
 
         statement = json.loads(body)
+        self.validator.validate(statement)
         self.assertEqual(statement["_type"], "https://in-toto.io/Statement/v1")
         self.assertEqual(statement["predicateType"], PREDICATE)
         predicate = statement["predicate"]
@@ -101,6 +109,8 @@ class Attest(unittest.TestCase):
         compiler = report["definition"]["toolchain"]["compiler"]
         self.assertEqual(predicate["compiler"]["driver_sha256"], compiler["resolved_sha256"])
         self.assertEqual(predicate["profiles"][0]["controls"], "verified")
+        for profile in predicate["profiles"]:
+            self.assertEqual(profile["cases_planned"], len(report["definition"]["target"]["cases"]))
         # Derive every subject digest from the original, on-disk bytes.
         names = ["report.json"] + [item["path"] for item in report["files"]]
         expected = [{"name": name, "digest": {"sha256": sha256((saved / name).read_bytes()).hexdigest()}}
@@ -134,6 +144,10 @@ class Attest(unittest.TestCase):
         alias = self.root / "alias"
         alias.symlink_to(self.private.parent)
         self.sign(report_id, alias / "private.pem", error="private_key_unavailable")
+        self.cli("keygen", "--out", "alias/pair", error="key_directory_invalid")
+        self.assertFalse((self.root / "keys/pair").exists())
+        self.cli("keygen", "--out", "keys/../pair", error="key_directory_invalid")
+        self.assertFalse((self.root / "pair").exists())
         self.round_trip(report_id, "no_errors_observed", "complete")
 
     def test_findings_bind_the_exact_report_and_evidence(self):
@@ -167,6 +181,16 @@ class Attest(unittest.TestCase):
         self.cli("keygen", "--out", "other")
         self.verify(report_id, "other/public.pem", error="signature_invalid")
         body = b64decode(envelope["payload"])
+        statement = json.loads(body)
+        profile = statement["predicate"]["profiles"][0]
+        self.assertEqual(profile["cases_executed"], 0)
+        for count in (0, 65):
+            profile["cases_planned"] = count
+            with self.assertRaises(ValidationError):
+                self.validator.validate(statement)
+        del profile["cases_planned"]
+        with self.assertRaises(ValidationError):
+            self.validator.validate(statement)
         signature, = envelope["signatures"]
         sig = b64decode(signature["sig"])
         changed = bytes([sig[0] ^ 1]) + sig[1:]
