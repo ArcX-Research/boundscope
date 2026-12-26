@@ -3,7 +3,16 @@
 Boundscope is a local testing tool for C and C++ programs. It finds memory errors,
 saves the evidence, and retests fixes. Use it from a terminal or an AI agent.
 
-![A recorded check of the buffer example: phases, timing, and the overflow linked to its source.](assets/buffer-execution.svg)
+**Run only trusted code.** Boundscope executes the registered compiler and
+program with your account's permissions. A quiet result covers the declared
+inputs and instruments only.
+
+| Goal | Start here |
+| --- | --- |
+| Check your installation | [Run the instrument controls](#check-the-compiler-and-sanitizer-controls) |
+| Try a check and retest | [C buffer](#example-writing-past-a-buffer) or [C++ lifetime](#c-example-reading-freed-memory) |
+| Connect an AI agent | [Configure MCP](#use-with-an-ai-agent) or [try the scripted workflow](#exercise-a-scripted-ai-agent-workflow) |
+| Review a saved run | [Read its evidence](#read-the-evidence) or [verify and export SARIF](#check-and-export-evidence-offline) |
 
 ## Get started
 
@@ -31,6 +40,42 @@ PY
 
 This refuses to overwrite an existing demo. The configurations use
 `/usr/bin/clang`; change `compiler` if your Clang is elsewhere.
+
+## Check the compiler and sanitizer controls
+
+Before running a project, test the instruments required by its configuration.
+
+```sh
+target/debug/boundscope \
+  --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports \
+  doctor
+```
+
+On a working installation, expect exit **0** and a JSON document with
+`"status": "verified"`. For this example, the `asan-ubsan` row for `c11`
+shows these observations under `controls`.
+
+| Mode | Observed | Verified |
+| --- | --- | --- |
+| `heap-buffer-overflow` | `["heap-buffer-overflow"]` | `true` |
+| `signed-integer-overflow` | `["signed-integer-overflow"]` | `true` |
+| `clean` | `[]` | `true` |
+
+`doctor` runs the configured compiler, the registered symbolizer if used,
+and Boundscope's built-in controls. It never builds or runs a registered
+target. Each profile and language standard runs once. If any target requires
+that combination, the row is required. An unsupported optional profile is
+shown separately. A required profile without verified controls, cancellation,
+or a failed probe gives exit **2**. Required isolation stops the probe before
+execution when no backend is available.
+
+The JSON includes the compiler and resolved driver digests, isolation status
+and optional tool registration. An `identified` symbolizer answered a version
+probe and was fingerprinted. This does not establish symbol quality.
+`not_used_by_controls` tools were never executed. The probe uses temporary
+store space and saves no report or trace. Each project check runs fresh
+controls and records its own evidence.
 
 ## Example: writing past a buffer
 
@@ -120,6 +165,31 @@ target/debug/boundscope \
 
 Expect both cases to finish cleanly and exit code **0**.
 
+## Follow an unattended check
+
+Use a fresh path for the trace ID in an existing directory outside the
+evidence store. For example, run this on a fresh copy of the buffer example.
+
+```sh
+target/debug/boundscope --compact --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports check buffer-demo \
+  --trace-id-file build/readme-demo/check.id
+target/debug/boundscope --store build/readme-demo/reports \
+  trace "$(cat build/readme-demo/check.id)"
+```
+
+Expect exit **1** for the example finding and **0** for reading the trace.
+Both `check` and `retest` announce `boundscope: trace ID` on standard error
+when a trace starts. Drain both output pipes and match the trace line
+even if a cleanup warning appears first. With `--trace-id-file`, Boundscope publishes the same
+32-character ID and a newline before calling the compiler. An existing file
+or an unwritable path stops the request before execution. Never reuse a
+previous ID file for another attempt. A trace can exist even when no report
+was saved. Check its state before asking for a report.
+
+`--compact` writes JSON results on one line. Raw stream output keeps its
+usual byte and terminal handling.
+
 ## Read the evidence
 
 The full report holds the definition that was executed, the identity of the
@@ -159,12 +229,10 @@ Use `list-reports` to find saved reports and `list-traces` to find attempts that
 failed before saving a report. One unreadable entry is listed with its `id` and
 `error`; the others are still shown.
 
-![Possible paths from process termination to a saved result.](assets/case-outcomes.svg)
-
-Both diagrams were drawn for version 0.1 and are examples; the commands return
-JSON. Since then the `compiler` phase became `toolchain`, a `controls` phase
-runs before each build, a case that a sanitizer stops exits with code 97, and
-`sanitizer_log_incomplete` joined the case statuses.
+A typical check records toolchain identification, snapshot capture,
+instrument controls, the target build, cases, verification and publication.
+The trace records process facts. Read the report for findings and the
+comparison. A trace ending before publication cannot establish a clean run.
 
 ## Check and export evidence offline
 
@@ -599,7 +667,7 @@ Clang. A test that needs something the machine lacks prints
 (`clang-sanitizers,clang-cxx,llvm-symbolizer`) to make a missing one fail.
 
 The [offline export tests](tests/python/test_evidence.py) use the JSON
-Schema validator included with the test MCP client. With the environment
+Schema validator pinned in the test requirements. With the environment
 from [the test requirements](tests/python/requirements.txt) active, run
 `cargo build --locked` and `python tests/python/test_evidence.py`. The
 tests validate real exports against the [OASIS SARIF 2.1.0 schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json)

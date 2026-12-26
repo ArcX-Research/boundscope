@@ -61,24 +61,24 @@ impl Isolation {
     /// Resolve a policy before anything is compiled or executed. `Required`
     /// fails closed while no backend exists.
     pub fn resolve(policy: Policy) -> Result<Self> {
-        let detail = match policy {
-            Policy::Off => None,
-            Policy::Auto => Some(IsolationDetail::NoBackend),
-            Policy::Required => {
-                return Err(
-                    "isolation is required, but this build has no isolation backend; nothing was compiled or executed"
-                        .into(),
-                );
-            }
-        };
-        Ok(Self {
-            facts: IsolationFacts {
-                policy,
-                backend: "none".into(),
-                verified: false,
-                detail,
-            },
-        })
+        let facts = Self::status(policy);
+        if policy == Policy::Required && !facts.verified {
+            return Err(
+                "isolation is required, but this build has no isolation backend; nothing was compiled or executed"
+                    .into(),
+            );
+        }
+        Ok(Self { facts })
+    }
+
+    /// Report an unavailable required policy without authorizing execution.
+    pub(crate) fn status(policy: Policy) -> IsolationFacts {
+        IsolationFacts {
+            policy,
+            backend: "none".into(),
+            verified: false,
+            detail: (!policy.is_off()).then_some(IsolationDetail::NoBackend),
+        }
     }
 
     /// No sandbox, for work that only inspects local tools.

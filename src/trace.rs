@@ -197,23 +197,20 @@ pub struct Trace {
 }
 
 impl Trace {
-    pub fn start(store: &Store, operation: Operation) -> Result<Self> {
-        let directory = store.root.join("traces");
-        private_dir(&directory)?;
+    // Doctor shares the process recorder but publishes no report or trace.
+    pub(crate) fn probe(store: &Store) -> Result<Self> {
+        Self::new(tempfile::tempfile_in(&store.root).map_err(|e| e.to_string())?)
+    }
+
+    fn new(file: File) -> Result<Self> {
         let mut random = [0u8; 16];
         File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut random))
             .map_err(|e| e.to_string())?;
         let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        // O_APPEND: every record lands at the end of the file, whatever else
-        // happened to the file offset.
-        let temporary = tempfile::Builder::new()
-            .append(true)
-            .tempfile_in(&directory)
-            .map_err(|e| e.to_string())?;
-        let mut trace = Self {
+        Ok(Self {
             id,
-            file: temporary.as_file().try_clone().map_err(|e| e.to_string())?,
+            file,
             started: Instant::now(),
             sequence: 0,
             bytes: 0,
@@ -221,7 +218,19 @@ impl Trace {
             phase: Phase::Configuration,
             profile: None,
             case_index: None,
-        };
+        })
+    }
+
+    pub fn start(store: &Store, operation: Operation) -> Result<Self> {
+        let directory = store.root.join("traces");
+        private_dir(&directory)?;
+        // O_APPEND: every record lands at the end of the file, whatever else
+        // happened to the file offset.
+        let temporary = tempfile::Builder::new()
+            .append(true)
+            .tempfile_in(&directory)
+            .map_err(|e| e.to_string())?;
+        let mut trace = Self::new(temporary.as_file().try_clone().map_err(|e| e.to_string())?)?;
         let created_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?

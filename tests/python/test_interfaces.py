@@ -101,6 +101,48 @@ class Interfaces(unittest.TestCase):
     def stream(self, report_id, *args):
         return subprocess.run([str(CLI), "--store", str(self.store), "stream", report_id, *args], cwd=self.root, capture_output=True, timeout=60)
 
+    def test_cli_trace_notice_uses_new_files_and_precedes_execution(self):
+        path = self.root / "active.id"
+        first = self.cli("--compact", "check", "fixture", "--trace-id-file", path.name)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(first.stdout.splitlines()), 1)
+        baseline = json.loads(first.stdout)["id"]
+        self.assertEqual(first.stderr.splitlines()[0], "boundscope: trace " + baseline)
+        self.assertEqual(path.read_text(), baseline + "\n")
+        self.assertEqual(path.stat().st_mode & 0o077, 0)
+        second = self.cli("retest", baseline, "--trace-id-file", "second.id", "--compact")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(len(second.stdout.splitlines()), 1)
+        retest = json.loads(second.stdout)
+        self.assertEqual(retest["comparison"]["baseline_report_id"], baseline)
+        self.assertEqual((self.root / "second.id").read_text(), retest["id"] + "\n")
+        self.assertEqual(second.stderr.splitlines()[0], "boundscope: trace " + retest["id"])
+
+        marker = self.root / "compiler-ran"
+        wrapper = self.root / "compiler"
+        wrapper.write_text("#!/bin/sh\ntouch " + shlex.quote(str(marker)) + "\nexit 1\n")
+        wrapper.chmod(0o700)
+        self.document["compiler"] = str(wrapper)
+        self.save_config()
+        link = self.root / "alias"
+        link.symlink_to(path)
+        store_alias = self.root / "store-alias"
+        store_alias.symlink_to(self.store, target_is_directory=True)
+        for refused in (path, link, store_alias / baseline / "extra", self.root / "absent" / "id",
+                        "directory/", "directory/."):
+            out = self.cli("check", "fixture", "--trace-id-file", refused)
+            self.assertEqual((out.returncode, out.stdout), (2, ""))
+            failed = out.stderr.splitlines()[0].removeprefix("boundscope: trace ")
+            self.assertRegex(failed, r"^[a-f0-9]{32}$")
+            trace = self.cli("trace", failed, "--compact")
+            self.assertEqual(len(trace.stdout.splitlines()), 1)
+            self.assertEqual(json.loads(trace.stdout)["state"], "failed")
+            self.assertFalse(marker.exists())
+        self.assertFalse((self.root / "directory").exists())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(path.read_text(), baseline + "\n")
+        self.assertEqual(self.cli("verify", baseline).returncode, 0)
+
     def test_cli_exit_codes_and_real_diagnostics(self):
         clean = self.cli("check", "fixture")
         self.assertEqual(clean.returncode, 0, clean.stderr)
@@ -603,6 +645,13 @@ int main(int argc, char **argv) {
             reports = [p for p in self.store.glob("*/report.json") if re.fullmatch(r"[0-9a-f]{32}", p.parent.name)]
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
+        # Publication comes before the final trace event and workspace
+        # teardown. The lock name is removed only after both complete.
+        lock = self.store / "locks" / (reports[0].parent.name + ".lock")
+        while lock.exists():
+            self.assertLess(time.monotonic(), until, "cancelled run did not finish cleanup")
+            time.sleep(0.02)
+        self.assertEqual(len(reports), 1)
         report = json.loads(reports[0].read_text())
         self.assertEqual(report["execution"], "cancelled")
         self.assertEqual(report["outcome"], "incomplete")
