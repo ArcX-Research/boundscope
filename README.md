@@ -3,7 +3,16 @@
 Boundscope is a local testing tool for C and C++ programs. It finds memory errors,
 saves the evidence, and retests fixes. Use it from a terminal or an AI agent.
 
-![A recorded check of the buffer example: phases, timing, and the overflow linked to its source.](assets/buffer-execution.svg)
+**Run only trusted code.** Boundscope executes the registered compiler and
+program with your account's permissions. A quiet result covers the declared
+inputs and instruments only.
+
+| Goal | Start here |
+| --- | --- |
+| Check your installation | [Run the instrument controls](#check-the-compiler-and-sanitizer-controls) |
+| Try a check and retest | [C buffer](#example-writing-past-a-buffer) or [C++ lifetime](#c-example-reading-freed-memory) |
+| Connect an AI agent | [Configure MCP](#use-with-an-ai-agent) or [try the scripted workflow](#exercise-a-scripted-ai-agent-workflow) |
+| Review a saved run | [Read its evidence](#read-the-evidence) or [verify and export SARIF](#check-and-export-evidence-offline) |
 
 ## Get started
 
@@ -171,7 +180,8 @@ target/debug/boundscope --store build/readme-demo/reports \
 
 Expect exit **1** for the example finding and **0** for reading the trace.
 Both `check` and `retest` announce `boundscope: trace ID` on standard error
-when a trace starts. With `--trace-id-file`, Boundscope publishes the same
+when a trace starts. Drain both output pipes and match the trace line
+even if a cleanup warning appears first. With `--trace-id-file`, Boundscope publishes the same
 32-character ID and a newline before calling the compiler. An existing file
 or an unwritable path stops the request before execution. Never reuse a
 previous ID file for another attempt. A trace can exist even when no report
@@ -219,12 +229,10 @@ Use `list-reports` to find saved reports and `list-traces` to find attempts that
 failed before saving a report. One unreadable entry is listed with its `id` and
 `error`; the others are still shown.
 
-![Possible paths from process termination to a saved result.](assets/case-outcomes.svg)
-
-Both diagrams were drawn for version 0.1 and are examples; the commands return
-JSON. Since then the `compiler` phase became `toolchain`, a `controls` phase
-runs before each build, a case that a sanitizer stops exits with code 97, and
-`sanitizer_log_incomplete` joined the case statuses.
+A typical check records toolchain identification, snapshot capture,
+instrument controls, the target build, cases, verification and publication.
+The trace records process facts. Read the report for findings and the
+comparison. A trace ending before publication cannot establish a clean run.
 
 ## Check and export evidence offline
 
@@ -659,7 +667,7 @@ Clang. A test that needs something the machine lacks prints
 (`clang-sanitizers,clang-cxx,llvm-symbolizer`) to make a missing one fail.
 
 The [offline export tests](tests/python/test_evidence.py) use the JSON
-Schema validator included with the test MCP client. With the environment
+Schema validator pinned in the test requirements. With the environment
 from [the test requirements](tests/python/requirements.txt) active, run
 `cargo build --locked` and `python tests/python/test_evidence.py`. The
 tests validate real exports against the [OASIS SARIF 2.1.0 schema](https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json)

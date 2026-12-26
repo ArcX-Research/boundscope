@@ -7,6 +7,8 @@
 - [x] Save source/input snapshots, compiler identity, and bounded diagnostics.
 - [x] Retest changed source with the same registered definition and link evidence.
 - [x] Expose the shared engine through the CLI and MCP, with cancellation.
+- [x] Announce a durable trace ID before each check or retest, optionally
+  publish it in a new file, and offer compact JSON output for AI agents.
 - [x] Support MCP discovery and the legacy handshake, task status across
   processes, bounded structured results and explicit stream pages.
 - [x] Verify fault/control pairs, limits, malformed inputs, and official MCP use.
@@ -35,8 +37,8 @@
 Locally verified on macOS arm64 (Apple Clang 21 and Homebrew LLVM 23) and Linux
 arm64 (Clang 18). CLI, raw MCP, and the official MCP client cover execution,
 traces, cancellation, and linked retests. C++ builds use Clang's C++ driver mode
-so sanitizer runtimes are linked correctly. Hosted CI verification remains
-pending.
+so sanitizer runtimes are linked correctly. The [manual CI workflow](.github/workflows/ci.yml)
+also checks Ubuntu and macOS. Consult the run for the exact revision under review.
 
 ## 2. Existing project builds
 
