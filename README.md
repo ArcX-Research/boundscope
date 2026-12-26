@@ -310,8 +310,8 @@ Copy the [C configuration](examples/targets.json) or
 
 Use `list-targets` to review the configuration, then `check TARGET_ID` to run it.
 Pass your configuration with `--config` and choose a report directory with `--store`.
-Retests allow source edits; changed inputs, build settings or tools require a
-new check.
+Retests allow edits to unprotected files. Changed inputs, build settings or
+tools require a new check.
 
 The examples use the schema `boundscope.targets.v2`; files written for
 `boundscope.targets.v1` still load and mean what they meant. Schema v2 adds
@@ -348,6 +348,7 @@ cases to run without a diagnostic.
 | --- | --- | --- |
 | `standard` | target | `c99`, `c11`, `c17`, `c23`; `c++14`, `c++17`, `c++20`, `c++23` |
 | `defines` | target | Up to 32 of `NAME` or `NAME=value` |
+| `protected` | target | Unique paths spelled exactly as in `sources` or `headers`. The registered order and file digests are part of the definition. |
 | `stdin`, `stdin_base64`, `stdin_file` | case | Use one input per case. Text accepts 64 KiB. Base64 and files below `root` accept up to 1 MiB decoded. All inputs together can use 16 MiB per target. The entire configuration, including encoded text, must fit in 1 MiB. |
 | `profiles`, `optional_profiles` | target | `asan-ubsan` is the default and the only profile this version runs. `tsan`, `msan` and `coverage` are accepted names: required, they make the result `incomplete`; optional, they are recorded as `unsupported`. |
 | `tools` | top level | `{"llvm-symbolizer": "/absolute/path"}` symbolizes reports with that program and records its SHA-256. |
@@ -362,6 +363,56 @@ Make/CMake integration, fuzzing, static analysis, leak checks, and thread
 checks are on the [roadmap](ROADMAP.md). The target kinds `fuzz` and `proof`
 and the `analyze` command are reserved for them and answer
 `not available in this build`.
+
+### Keep the test harness unchanged
+
+Before handing a repair to an AI agent, name the harness and any expected
+values in `protected`. For example, create a small disposable project.
+
+```sh
+mkdir -p build
+mkdir build/guarded && (
+  cd build/guarded || exit 1
+  printf '%s\n' '#include "expected.h"' 'int twice(int);' \
+    'int main(void) { return twice(3) != EXPECTED; }' > main.c
+  printf '%s\n' '#define EXPECTED 6' > expected.h
+  printf '%s\n' 'int twice(int n) { return n+n; }' > twice.c
+  cat > targets.json <<'JSON'
+{
+  "schema": "boundscope.targets.v2",
+  "compiler": "/usr/bin/clang",
+  "targets": [{
+    "id": "twice", "root": ".", "language": "c",
+    "sources": ["main.c", "twice.c"], "headers": ["expected.h"],
+    "protected": ["main.c", "expected.h"],
+    "cases": [{"id": "small"}]
+  }]
+}
+JSON
+)
+```
+
+```sh
+target/debug/boundscope --config build/guarded/targets.json \
+  --store build/guarded/reports check twice
+```
+
+Expect `no_errors_observed` and `protected_files: recorded`. Replace
+`n+n` with `2*n` in `twice.c`, then use the check's ID.
+
+```sh
+target/debug/boundscope --config build/guarded/targets.json \
+  --store build/guarded/reports retest BASELINE_ID
+```
+
+Expect `protected_files: unchanged`. Changing even one byte in `main.c` or
+`expected.h`, or dropping the protection, requires a new check. A retest
+then exits **2** before any build and saves no new report. This guards
+the declared files only. It cannot show that the implementation still
+behaves correctly on other inputs.
+
+A summary says `none_declared` when the list is empty or omitted, and
+`unverified` when a protected retest's baseline is missing or unreadable.
 
 ## Use with an AI agent
 

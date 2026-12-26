@@ -41,6 +41,8 @@ pending.
 - [ ] Let a maintainer register a reviewed Make/CMake build recipe and test entry
   point. Record instrumentation and dependency provenance; reject unverifiable
   sanitizer coverage instead of implying a fully instrumented build.
+- [x] Bind protected sources and headers to the test definition. Refuse
+  retests with changed harness bytes and check saved snapshots on read.
 - [x] Register binary inputs without requiring UTF-8 text, as base64 or as a
   file, and preserve the exact bytes.
 - [ ] Offer a reproducible case export.

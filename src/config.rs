@@ -55,6 +55,9 @@ pub struct Target {
     pub sources: Vec<PathBuf>,
     #[serde(default)]
     pub headers: Vec<PathBuf>,
+    /// Declared files whose captured bytes are part of the test definition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected: Vec<PathBuf>,
     #[serde(default)]
     pub include_dirs: Vec<PathBuf>,
     /// Preprocessor definitions, `NAME` or `NAME=value`.
@@ -375,6 +378,23 @@ impl Target {
                 return Err(format!("duplicate declared file: {}", path.display()));
             }
         }
+        if self.protected.len() > files.len() {
+            return Err("protected must be a subset of the declared files".into());
+        }
+        let mut protected = HashSet::new();
+        for path in &self.protected {
+            // Path equality normalizes repeated separators and embedded
+            // dots. Require the exact spelling in sources or headers.
+            if !files
+                .iter()
+                .any(|file| file.as_os_str() == path.as_os_str())
+            {
+                return Err("protected must name a declared source or header exactly".into());
+            }
+            if !protected.insert(path) {
+                return Err("protected must not repeat a file".into());
+            }
+        }
         for path in &self.include_dirs {
             relative_path(path)?;
         }
@@ -490,6 +510,7 @@ fn reject_v2_fields(document: &Value) -> Result<()> {
                 "kind",
                 "standard",
                 "defines",
+                "protected",
                 "profiles",
                 "optional_profiles",
                 "fuzz",
@@ -676,12 +697,13 @@ mod tests {
 
         // Every later field is refused under the v1 schema name.
         type Edit = fn(&mut Value);
-        let edits: [(&str, Edit); 11] = [
+        let edits: [(&str, Edit); 12] = [
             ("tools", |d| d["tools"] = json!({})),
             ("isolation", |d| d["isolation"] = json!("off")),
             ("kind", |d| d["targets"][0]["kind"] = json!("cases")),
             ("standard", |d| d["targets"][0]["standard"] = json!("c11")),
             ("defines", |d| d["targets"][0]["defines"] = json!([])),
+            ("protected", |d| d["targets"][0]["protected"] = json!([])),
             ("profiles", |d| {
                 d["targets"][0]["profiles"] = json!(["asan-ubsan"])
             }),
@@ -713,6 +735,55 @@ mod tests {
         let mut other = v1.clone();
         other["schema"] = json!("boundscope.targets.v3");
         assert!(scratch.load(&other).unwrap_err().contains("unsupported"));
+    }
+
+    #[test]
+    fn protected_paths_are_exact_unique_declared_files_only() {
+        let scratch = Scratch::new();
+        let mut document = scratch.document(SCHEMA_V2);
+        document["targets"][0]["headers"] = json!(["inc/limits.h"]);
+        let load = |paths: Value| {
+            let mut edited = document.clone();
+            edited["targets"][0]["protected"] = paths;
+            scratch.load(&edited)
+        };
+        let target = load(json!(["main.c", "inc/limits.h"]))
+            .unwrap()
+            .targets
+            .remove(0);
+        assert_eq!(target.protected.len(), 2);
+        let omitted = scratch.load(&document).unwrap();
+        let empty = load(json!([])).unwrap();
+        assert_eq!(
+            serde_json::to_value(omitted).unwrap(),
+            serde_json::to_value(empty).unwrap()
+        );
+        for bad in [
+            "",
+            "../main.c",
+            "/main.c",
+            "MAIN.C",
+            "other.c",
+            "inc",
+            "inc//limits.h",
+            "inc/./limits.h",
+        ] {
+            let error = load(json!([bad])).unwrap_err();
+            assert!(
+                error.contains("declared source or header exactly"),
+                "{error}"
+            );
+        }
+        assert!(
+            load(json!(["main.c", "main.c"]))
+                .unwrap_err()
+                .contains("repeat")
+        );
+        assert!(
+            load(json!(vec!["main.c"; 257]))
+                .unwrap_err()
+                .contains("subset")
+        );
     }
 
     #[test]
