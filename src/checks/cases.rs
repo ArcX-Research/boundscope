@@ -7,7 +7,7 @@
 use super::{ComparisonDetail, Context, Prepared, Verdict};
 use crate::{
     Result,
-    config::{Catalog, TOTAL_INPUT_BYTES, Target},
+    config::{Catalog, INPUT_BYTES, TOTAL_INPUT_BYTES, Target, TargetKind},
     diagnostics::{self, CWE_MAPPING, Finding, SourceContext},
     digest,
     files::Directory,
@@ -842,27 +842,40 @@ impl Evidence {
         if plan.inputs.len() != target.cases.len() {
             return mismatch("planned inputs differ from the cases");
         }
+        let mut total = 0;
         for (input, case) in plan.inputs.iter().zip(&target.cases) {
             let path = input_path(&case.id);
             let listed = report.files.iter().find(|file| file.path == path);
+            let inline = case
+                .inline_input()
+                .map_err(|_| "invalid saved case input")?;
             if input.case != case.id
+                || input.bytes > INPUT_BYTES
+                || inline.is_some_and(|bytes| {
+                    bytes.len() != input.bytes || digest(&bytes) != input.sha256
+                })
                 || listed
                     .is_none_or(|file| file.sha256 != input.sha256 || file.bytes != input.bytes)
             {
                 return mismatch("a case input differs from its definition");
             }
+            total += input.bytes;
+            if total > TOTAL_INPUT_BYTES {
+                return mismatch("case inputs exceed the combined limit");
+            }
         }
-        let required = target.profiles.iter().map(|profile| (*profile, true));
-        let optional = target
-            .optional_profiles
-            .iter()
-            .map(|profile| (*profile, false));
-        if self.profiles.len() != plan.profiles.len()
-            || !required
-                .chain(optional)
-                .eq(plan.profiles.iter().map(|p| (p.profile, p.required)))
+        let symbolizer = report
+            .definition
+            .toolchain
+            .tools
+            .get("llvm-symbolizer")
+            .map(|tool| tool.path.as_path());
+        if target.kind != TargetKind::Cases
+            || plan.environment != base_environment()
+            || plan.profiles != instrument::plan_for(target, symbolizer, &report.platform.os)
+            || self.profiles.len() != plan.profiles.len()
         {
-            return mismatch("profiles differ from the plan");
+            return mismatch("profiles or environment differ from the plan");
         }
         let limit = target.limits.output_bytes;
         let control_limit = instrument::control_limits(&target.limits).output_bytes;

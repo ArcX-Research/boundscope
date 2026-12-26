@@ -1042,6 +1042,50 @@ fn binary_input_is_delivered_and_saved_exactly_and_is_part_of_the_definition() {
     assert!(error.contains("fingerprint mismatch"), "{error}");
     fs::write(&saved, [0x00, 0xff, 0x0a, 0x80]).unwrap();
 
+    // The inline values describe the same bytes as the plan and manifest.
+    // A new definition digest alone cannot justify a different input.
+    let path = fixture.saved(&report.id).join("report.json");
+    let original = fs::read(&path).unwrap();
+    for (pointer, changed) in [
+        ("/definition/target/cases/0/stdin", "edit\n"),
+        ("/definition/target/cases/1/stdin_base64", "AP8KgQ=="),
+    ] {
+        common::rewrite_report(&fixture.saved(&report.id), |document| {
+            *document.pointer_mut(pointer).unwrap() = json!(changed);
+            document["definition_sha256"] =
+                json!(boundscope::report::definition_digest(&document["definition"]).unwrap());
+        });
+        let error = fixture.store().load(&report.id).unwrap_err();
+        assert!(error.contains("a case input differs"), "{error}");
+        fs::write(&path, &original).unwrap();
+    }
+
+    // Even a self-consistent file, manifest and plan cannot exceed the
+    // per-case bound. No project paths from the report are opened.
+    let oversized = vec![0; boundscope::config::INPUT_BYTES + 1];
+    let saved = fixture.saved(&report.id).join("inputs/file.stdin");
+    fs::write(&saved, &oversized).unwrap();
+    common::rewrite_report(&fixture.saved(&report.id), |document| {
+        let record = document["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["path"] == "inputs/file.stdin")
+            .unwrap();
+        let digest = json!(boundscope::digest(&oversized));
+        record["sha256"] = digest.clone();
+        record["bytes"] = json!(oversized.len());
+        let input = &mut document["definition"]["plan"]["inputs"][2];
+        input["sha256"] = digest;
+        input["bytes"] = json!(oversized.len());
+        document["definition_sha256"] =
+            json!(boundscope::report::definition_digest(&document["definition"]).unwrap());
+    });
+    let error = fixture.store().load(&report.id).unwrap_err();
+    assert!(error.contains("a case input differs"), "{error}");
+    fs::write(&path, &original).unwrap();
+    fs::write(&saved, blob).unwrap();
+
     // The input file is read again for a retest: unchanged, the retest runs.
     let again = fixture.retest(&report.id).unwrap();
     assert_eq!(again.outcome, Outcome::NoErrorsObserved);
@@ -1216,6 +1260,26 @@ fn saved_metadata_stream_facts_and_safety_claims_must_match_the_writer() {
     let dir = fixture.saved(&report.id);
     let file = dir.join("report.json");
     let original: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // A reader on the other platform checks the writer's linker flags.
+    let mut other = original.clone();
+    let linux = cfg!(target_os = "linux");
+    other["platform"]["os"] = json!(if linux { "macos" } else { "linux" });
+    fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(fixture.store().load(&report.id).is_err());
+    let args = other["definition"]["plan"]["profiles"][0]["compile_args"]
+        .as_array_mut()
+        .unwrap();
+    let alias = json!("-Wl,--defsym=__sysv_signal=signal");
+    if linux {
+        assert_eq!(args.pop(), Some(alias));
+    } else {
+        args.push(alias);
+    }
+    other["definition_sha256"] =
+        json!(boundscope::report::definition_digest(&other["definition"]).unwrap());
+    fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+    fixture.store().load(&report.id).unwrap();
+
     let mut accepted = Vec::new();
     let marker = "UNTRUSTED\n\u{1b}[2J";
     for (key, value) in [
@@ -1228,6 +1292,15 @@ fn saved_metadata_stream_facts_and_safety_claims_must_match_the_writer() {
         ("/limitations", json!([])),
         ("/definition/target/id", json!(marker)),
         ("/definition/target/cases/0/id", json!(marker)),
+        ("/definition/target/cases/0/stdin", json!("changed")),
+        ("/definition/plan/environment/PATH", json!(marker)),
+        ("/definition/plan/profiles/0/compile_args/0", json!(marker)),
+        ("/definition/plan/profiles/0/target_args/0", json!(marker)),
+        ("/definition/plan/profiles/0/log_variables/0", json!(marker)),
+        (
+            "/definition/plan/profiles/0/runtime_env/ASAN_OPTIONS",
+            json!(marker),
+        ),
         ("/definition/toolchain/compiler/version", json!(marker)),
         (
             "/definition/toolchain/compiler/version",

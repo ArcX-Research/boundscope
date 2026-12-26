@@ -86,8 +86,8 @@ struct Spec {
     sanitize: [&'static str; 2],
     /// Further flags that configure the instrument.
     flags: &'static [&'static str],
-    /// Linker arguments the instrument needs on this platform.
-    link: &'static [&'static str],
+    /// Linker arguments the instrument needs on Linux.
+    linux_link: &'static [&'static str],
     /// Arguments of the target build only: see [`ProfilePlan::target_args`].
     target_flags: &'static [&'static str],
     /// Runtime options, in addition to the base environment.
@@ -108,7 +108,7 @@ const fn unimplemented(name: &'static str) -> Spec {
         unsupported: Some(Unsupported::NotImplemented),
         sanitize: ["", ""],
         flags: &[],
-        link: &[],
+        linux_link: &[],
         target_flags: &[],
         environment: &[],
         symbolizer_variables: &[],
@@ -183,10 +183,7 @@ const UBSAN_OPTIONS: &str = concat!(
 /// call to the runtime's `signal`. The handler then has the semantics glibc
 /// gives `signal` outside strict mode (it stays installed, and interrupted
 /// calls restart).
-#[cfg(target_os = "linux")]
 const SIGNAL_ALIAS: &[&str] = &["-Wl,--defsym=__sysv_signal=signal"];
-#[cfg(not(target_os = "linux"))]
-const SIGNAL_ALIAS: &[&str] = &[];
 
 const fn spec(profile: Profile) -> Spec {
     match profile {
@@ -200,7 +197,7 @@ const fn spec(profile: Profile) -> Spec {
                 "-fno-sanitize-recover=all",
                 "-fsanitize-address-use-after-return=always",
             ],
-            link: SIGNAL_ALIAS,
+            linux_link: SIGNAL_ALIAS,
             // The functions a program defines to give the runtimes defaults
             // and suppressions of its own. A suppression cannot be overridden
             // from the environment, so the functions are renamed in the
@@ -310,7 +307,7 @@ pub struct ProfilePlan {
     pub unsupported: Option<Unsupported>,
 }
 
-fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
+fn compile_arguments(profile: Profile, target: &Target, os: &str) -> Vec<String> {
     let spec = spec(profile);
     let (driver, language, sanitize) = match target.language {
         Language::C => ("gcc", "c", spec.sanitize[0]),
@@ -334,12 +331,24 @@ fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
     ];
     args.extend(spec.flags.iter().map(|flag| flag.to_string()));
     args.extend(["-fno-common", "-Wall", "-Wextra", "-Wpedantic"].map(String::from));
-    args.extend(spec.link.iter().map(|flag| flag.to_string()));
+    if os == "linux" {
+        args.extend(spec.linux_link.iter().map(|flag| flag.to_string()));
+    }
     args
 }
 
 /// The plans for every profile a target names, required profiles first.
 pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
+    plan_for(
+        target,
+        catalog.tools.get("llvm-symbolizer").map(PathBuf::as_path),
+        std::env::consts::OS,
+    )
+}
+
+/// Rebuild the flags and environment for the platform that produced the
+/// evidence. Verifying a saved plan never opens the symbolizer or project.
+pub(crate) fn plan_for(target: &Target, symbolizer: Option<&Path>, os: &str) -> Vec<ProfilePlan> {
     let profiles = target.profiles.iter().map(|profile| (*profile, true));
     let optional = target
         .optional_profiles
@@ -365,7 +374,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect();
-            if let Some(symbolizer) = catalog.tools.get("llvm-symbolizer") {
+            if let Some(symbolizer) = symbolizer {
                 for variable in spec.symbolizer_variables {
                     runtime_env.insert(
                         variable.to_string(),
@@ -376,7 +385,7 @@ pub fn plan(target: &Target, catalog: &Catalog) -> Vec<ProfilePlan> {
             ProfilePlan {
                 profile,
                 required,
-                compile_args: compile_arguments(profile, target),
+                compile_args: compile_arguments(profile, target, os),
                 target_args: spec.target_flags.iter().map(|f| f.to_string()).collect(),
                 runtime_env,
                 log_variables: spec.log_variables.iter().map(|v| v.to_string()).collect(),
