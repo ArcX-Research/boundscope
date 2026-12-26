@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_divide_by_zero.c:24:23: runtime error: division by zero
+    #0 0x000100058930 in main ubsan_divide_by_zero.c:24
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: integer-divide-by-zero /fixture/lab/canaries/ubsan_divide_by_zero.c:24:23 

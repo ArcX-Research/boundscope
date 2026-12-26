@@ -2,8 +2,12 @@
 import json
 import os
 from pathlib import Path
+import pty
 import queue
 import re
+import select
+import shlex
+import signal
 import subprocess
 import tempfile
 import threading
@@ -77,7 +81,7 @@ class Interfaces(unittest.TestCase):
         (self.root / "cases.c").write_text((REPO / "tests/fixtures/c/cases.c").read_text())
         self.config = self.root / "targets.json"
         self.store = self.root / "reports"
-        self.document = {"schema": "boundscope.targets.v1", "compiler": os.environ.get("BOUNDSCOPE_TEST_CLANG", "/usr/bin/clang"), "targets": [{"id": "fixture", "root": ".", "language": "c", "sources": ["cases.c"], "cases": [{"id": "safe", "args": ["safe"], "stdin": "hello\n"}], "limits": {"test_timeout_ms": 10000}}]}
+        self.document = {"schema": "boundscope.targets.v1", "compiler": os.environ.get("BOUNDSCOPE_TEST_CLANG", "/usr/bin/clang"), "targets": [{"id": "fixture", "root": ".", "language": "c", "sources": ["cases.c"], "cases": [{"id": "safe", "args": ["safe"], "stdin": "hello\n"}], "limits": {"build_timeout_ms": 120000, "test_timeout_ms": 30000}}]}
         self.save_config()
 
     def save_config(self):
@@ -91,6 +95,9 @@ class Interfaces(unittest.TestCase):
     def cli(self, *args, env=None):
         # A bare relative config filename exercises default working-directory resolution.
         return subprocess.run([str(CLI), "--config", "targets.json", "--store", str(self.store), *args], cwd=self.root, env=env, text=True, capture_output=True, timeout=60)
+
+    def stream(self, report_id, *args):
+        return subprocess.run([str(CLI), "--store", str(self.store), "stream", report_id, *args], cwd=self.root, capture_output=True, timeout=60)
 
     def test_cli_exit_codes_and_real_diagnostics(self):
         clean = self.cli("check", "fixture")
@@ -111,6 +118,192 @@ class Interfaces(unittest.TestCase):
         missing = self.cli("check", "unregistered")
         self.assertEqual(missing.returncode, 2)
         self.assertIn("unknown registered target", missing.stderr)
+        # A reserved operation says that it does not exist yet, and saves nothing.
+        reports = len(json.loads(self.cli("list-reports").stdout)["reports"])
+        reserved = self.cli("analyze", "fixture")
+        self.assertEqual((reserved.returncode, reserved.stdout), (2, ""))
+        self.assertIn("analyze is not available in this build", reserved.stderr)
+        self.assertEqual(len(json.loads(self.cli("list-reports").stdout)["reports"]), reports)
+        version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
+        self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
+
+    def test_probe_errors_are_process_facts_and_never_echo_a_tool(self):
+        tool = self.root / "compiler"
+        tool.write_text("#!/bin/sh\nprintf '\\033]0;CANARY\\007' >&2\nexit 42\n")
+        tool.chmod(0o700)
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        session = self.session()
+        session.initialize()
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 2)
+        result = session.receive(2)["result"]
+        self.assertTrue(result["isError"], result)
+        cli = self.cli("check", "fixture")
+        self.assertEqual(cli.returncode, 2, cli.stderr)
+        for output in (json.dumps(result), cli.stdout + cli.stderr):
+            self.assertNotIn("CANARY", output)
+            self.assertIn("(exited) exit code 42", output)
+
+    def test_compiler_path_answers_must_be_printable_bounded_and_real(self):
+        tool = self.root / "compiler"
+        self.document["compiler"] = str(tool)
+        self.save_config()
+        for probe, path in [
+            ("-print-resource-dir", "/CANARY" + "a" * 1024),
+            ("-print-resource-dir", str(self.root / "CANARY")),
+            ("-print-resource-dir", str(tool)),
+            ("-print-prog-name=clang", str(self.root)),
+            ("-print-prog-name=clang", str(tool) + "\\t"),
+            ("-print-resource-dir", str(self.root) + "\\033]0;CANARY\\007"),
+        ]:
+            with self.subTest(probe=probe, path=path):
+                tool.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "' + probe + '" ]; then printf \'%b\\n\' ' + shlex.quote(path) + "; exit; fi\n"
+                    'case "$1" in\n'
+                    '--version) echo clang;;\n-print-prog-name=clang) echo "$0";;\n'
+                    '-dumpmachine) echo arm64-test;;\n*) exit 1;;\nesac\n'
+                )
+                tool.chmod(0o700)
+                result = self.cli("check", "fixture")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("compiler did not answer " + probe, result.stderr)
+                self.assertNotIn("CANARY", result.stderr + result.stdout)
+        self.assertFalse(list(self.store.glob("*/report.json")))
+
+    def test_errors_shown_on_a_terminal_escape_control_characters(self):
+        controller, terminal = pty.openpty()
+        try:
+            result = subprocess.run([str(CLI), "--config", "missing\x1b[2J", "list-targets"],
+                                    cwd=self.root, stderr=terminal, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(select.select([controller], [], [], 10)[0])
+            received = os.read(controller, 4096)
+            self.assertIn(b"missing\\x1b[2J", received)
+            self.assertNotIn(b"\x1b", received)
+        finally:
+            os.close(controller)
+            os.close(terminal)
+
+    def test_a_read_command_requires_a_successful_write(self):
+        # No race with the writer. The read end is already closed at spawn.
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            result = subprocess.run([str(CLI), "list-targets"], cwd=self.root, stdout=writer,
+                                    stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"could not write the result to standard output", result.stderr)
+
+    def test_a_blocked_read_command_keeps_default_signal_actions(self):
+        # Write more than fits in a pipe. Readiness tells us the CLI
+        # reached the write, after any signal handlers were installed.
+        self.document["targets"][0]["cases"] = [
+            {"id": f"large{i}", "stdin": "a" * 65_536} for i in range(15)
+        ]
+        self.save_config()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig), subprocess.Popen(
+                    [str(CLI), "list-targets"], cwd=self.root, stdout=subprocess.PIPE) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 10)[0])
+                    self.assertIsNone(process.poll())
+                    process.send_signal(sig)
+                    self.assertEqual(process.wait(timeout=3), -sig)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def test_a_truncated_capture_warns_without_changing_the_bytes(self):
+        self.document["targets"][0]["cases"] = [{"id": "large", "args": ["flood"]}]
+        self.document["targets"][0]["limits"]["output_bytes"] = 1024
+        self.save_config()
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        capture = self.stream(json.loads(checked.stdout)["id"], "--case", "large", "--name", "stdout")
+        self.assertEqual((capture.returncode, capture.stdout), (0, b"x" * 1024))
+        self.assertEqual(capture.stderr, b"boundscope: this capture was cut at its limit\n")
+
+    def test_read_commands_never_create_a_store(self):
+        for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
+            result = self.cli(*command)
+            self.assertEqual(result.returncode, 2, command)
+            self.assertIn("report store does not exist", result.stderr)
+            self.assertFalse(self.store.exists(), command)
+        listed = self.cli("list-targets")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout)["targets"][0]["id"], "fixture")
+        self.assertFalse(self.store.exists())
+
+    def test_a_reader_that_went_away_does_not_change_the_exit_code(self):
+        self.document["targets"][0]["cases"] = [{"id": "oob", "args": ["oob"]}]
+        self.save_config()
+        process = subprocess.Popen([str(CLI), "--config", "targets.json", "--store", str(self.store), "check", "fixture"],
+                                   cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process.stdout.close()
+        errors = process.stderr.read()
+        process.stderr.close()
+        self.assertEqual(process.wait(timeout=60), 1, errors)
+        self.assertIn("could not write the result to standard output", errors)
+        self.assertNotIn("panicked", errors)
+        listed = json.loads(self.cli("list-reports").stdout)["reports"]
+        self.assertEqual([entry["outcome"] for entry in listed], ["findings_observed"])
+
+    def test_corrupt_store_text_never_reaches_cli_or_mcp(self):
+        result = self.cli("check", "fixture")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report_id = json.loads(result.stdout)["id"]
+        session = self.session()
+        session.initialize()
+        marker = "UNTRUSTED\x1b[2J\n"
+        report = self.store / report_id / "report.json"
+        trace = self.store / "traces" / f"{report_id}.jsonl"
+        original_report = report.read_text()
+        original_trace = trace.read_text().splitlines()
+        for edit_key in [False, True]:
+            document = json.loads(original_report)
+            document[marker if edit_key else "outcome"] = marker
+            report.write_text(json.dumps(document))
+            event = json.loads(original_trace[1])
+            event["detail"][marker if edit_key else "phase"] = marker
+            trace.write_text("\n".join([original_trace[0], json.dumps(event)]) + "\n")
+            for command in ["report", "trace"]:
+                read = self.cli(command, report_id)
+                self.assertEqual(read.returncode, 2)
+                self.assertNotIn("UNTRUSTED", read.stderr + read.stdout)
+                listing = self.cli(f"list-{command}s")
+                self.assertEqual(listing.returncode, 0)
+                self.assertIn("error", json.loads(listing.stdout)[command + "s"][0])
+                self.assertNotIn("UNTRUSTED", listing.stderr + listing.stdout)
+                for call in ["list_" + command + "s", "get_" + command]:
+                    listing = call.startswith("list_")
+                    args = {} if listing else {command + "_id": report_id}
+                    session.send("tools/call", {"name": call, "arguments": args}, 2)
+                    reply = session.receive(2)["result"]
+                    self.assertEqual(reply["isError"], not listing)
+                    self.assertNotIn("UNTRUSTED", json.dumps(reply))
+
+    def test_mcp_returns_only_summary_for_legacy_reports(self):
+        import shutil
+
+        shutil.copytree(REPO / "tests/fixtures/store-v1", self.store)
+        self.store.chmod(0o700)
+        session = self.session()
+        session.initialize()
+        report_id = "7db2bd171aaf8ec68493eb21eb989bfc"
+        session.send("tools/call", {"name": "get_report", "arguments": {"report_id": report_id}}, 2)
+        reply = session.receive(2)["result"]
+        self.assertFalse(reply["isError"])
+        summary = reply["structuredContent"]
+        self.assertEqual(summary["finding_count"], 1)
+        self.assertNotIn("process", summary["cases"][0])
+        self.assertNotIn("case finished", json.dumps(reply))
+        self.assertNotIn("AddressSanitizer", json.dumps(reply))
+        original = self.cli("report", report_id)
+        self.assertEqual(original.returncode, 0)
+        self.assertIn("AddressSanitizer", original.stdout)
 
     def test_malformed_protocol_and_initialization(self):
         session = self.session()
@@ -154,7 +347,7 @@ class Interfaces(unittest.TestCase):
         self.assertTrue((self.store / "traces" / f"{trace_id}.jsonl").is_file())
         self.assertNotIn(str(self.root), json.dumps(progress))
         until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/case-child/descendant.pid")):
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
         session.send("notifications/cancelled", {"requestId": 40})
@@ -172,7 +365,7 @@ class Interfaces(unittest.TestCase):
         session.initialize()
         session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 10)
         until = time.monotonic() + 20
-        while not list(self.store.glob(".work-*/case-child/descendant.pid")):
+        while not list(self.store.glob(".work-*/asan-ubsan/case-child/descendant.pid")):
             self.assertLess(time.monotonic(), until)
             time.sleep(0.02)
 
@@ -192,9 +385,12 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(trace.returncode, 0, trace.stderr)
         self.assertEqual(json.loads(trace.stdout)["state"], "report_saved")
         self.assertFalse(list(self.store.glob(".work-*")))
-        self.assertEqual(len(report["cases"]), 1)
-        self.assertEqual(report["cases"][0]["status"], "cancelled")
-        child_pid = int(report["cases"][0]["process"]["stdout"].strip())
+        cases = report["evidence"]["profiles"][0]["cases"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["status"], "cancelled")
+        # Output is evidence beside the report, never text inside it.
+        self.assertNotIn("stdout", cases[0]["process"])
+        child_pid = int((reports[0].parent / "streams/asan-ubsan/cases/child.stdout").read_text().strip())
         # A killed orphan can briefly remain a zombie until the OS reaps it.
         state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True).stdout.strip()
         self.assertTrue(not state or state.startswith("Z"), f"descendant still running: {state}")
@@ -245,8 +441,23 @@ int main(int argc, char **argv) {
         self.assertEqual(completed.returncode, 0, completed.stderr)
         report = json.loads(completed.stdout)
         saved = (self.store / report["id"] / "report.json").read_text()
+        # The definition records the arguments; what the program printed is
+        # kept in stream files and never inside the report.
         self.assertIn("argument-canary-123", saved)
-        self.assertIn("source-canary-456", saved)
+        self.assertNotIn("source-canary-456", saved)
+        self.assertNotIn("source-canary-456", completed.stdout)
+        printed = self.stream(report["id"], "--case", "private-case", "--name", "stdout")
+        self.assertEqual(printed.stdout, b"argument-canary-123\nsource-canary-456\n")
+        echoed = self.stream(report["id"], "--case", "private-case", "--name", "stderr", "--profile", "asan-ubsan")
+        self.assertEqual(echoed.stdout, b"input-canary-789\n")
+        quiet = self.stream(report["id"], "--build", "--name", "stderr")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, b""))
+        for arguments in (["--case", "absent", "--name", "stdout"], ["--case", "../../targets", "--name", "stdout"],
+                          ["--case", "private-case", "--name", "stdout", "--profile", "tsan"],
+                          ["--case", "private-case", "--build", "--name", "stdout"], ["--name", "stdout"],
+                          ["--case", "private-case"], ["--case", "private-case", "--name", "stdin"]):
+            refused = self.stream(report["id"], *arguments)
+            self.assertEqual((refused.returncode, refused.stdout), (2, b""), arguments)
         trace_result = self.cli("trace", report["trace_id"])
         self.assertEqual(trace_result.returncode, 0, trace_result.stderr)
         trace_text = trace_result.stdout
@@ -256,6 +467,81 @@ int main(int argc, char **argv) {
         self.assertNotIn("environment-canary-000", saved)
         self.assertEqual(len(json.loads(self.cli("list-traces").stdout)["traces"]), 1)
         self.assertEqual(self.cli("trace", "../targets.json").returncode, 2)
+
+    def test_text_from_a_program_or_its_source_reaches_only_stream_output(self):
+        marker = "BOUNDSCOPE-CANARY-7f3a9c41"
+        (self.root / "cases.c").write_text((REPO / "tests/fixtures/c/canary.c").read_text())
+        self.document["targets"][0]["cases"] = [{"id": "quiet", "args": ["quiet"]}]
+        self.save_config()
+        # No memory error, a compiler message with the marker, and a complete
+        # forged sanitizer report with the marker on both streams.
+        # The text is no finding, and a run that printed it is not a clean one.
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        summary = json.loads(checked.stdout)
+        self.assertEqual((summary["outcome"], summary["finding_count"], summary["findings"]), ("incomplete", 0, []))
+        quiet = summary["profiles"][0]["cases"][0]
+        self.assertEqual((quiet["status"], quiet["reason"]), ("execution_failed", "report_outside_channel"))
+        report_id, trace_id = summary["id"], summary["trace_id"]
+        printed = [checked.stdout, checked.stderr]
+        for arguments in (["report", report_id], ["list-reports"], ["trace", trace_id], ["list-traces"], ["list-targets"]):
+            result = self.cli(*arguments)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            printed += [result.stdout, result.stderr]
+        session = self.session()
+        session.initialize()
+        calls = [("run_checks", {"target": "fixture"}), ("get_report", {"report_id": report_id}), ("list_reports", {}),
+                 ("get_trace", {"trace_id": trace_id}), ("list_traces", {}), ("list_targets", {})]
+        for number, (name, arguments) in enumerate(calls):
+            session.send("tools/call", {"name": name, "arguments": arguments}, 70 + number)
+            response = session.receive(70 + number, timeout=60)
+            self.assertFalse(response["result"].get("isError"), response)
+            printed.append(json.dumps(response))
+        self.assertEqual(len(printed), 18)
+        for text in printed:
+            self.assertNotIn("CANARY", text)
+        # The text is where output belongs: in the stream files, on request.
+        for name in ("stdout", "stderr"):
+            captured = self.stream(report_id, "--case", "quiet", "--name", name)
+            self.assertEqual(captured.stdout.count(marker.encode()), 6)
+        self.assertIn(marker.encode(), self.stream(report_id, "--build", "--name", "stderr").stdout)
+        quiet = self.stream(report_id, "--case", "quiet", "--name", "sanitizer_log")
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, b""))
+        # The same program with a real overflow: exactly one finding, taken
+        # from the sanitizer's own report and not from the forged text.
+        self.document["targets"][0]["cases"] = [{"id": "bug", "args": ["bug"]}]
+        self.save_config()
+        fault = self.cli("check", "fixture")
+        self.assertEqual(fault.returncode, 1, fault.stderr)
+        found = json.loads(fault.stdout)
+        self.assertEqual((found["finding_count"], found["findings"][0]["kind"]), (1, "heap-buffer-overflow"))
+        self.assertEqual(found["profiles"][0]["cases"][0]["reported_by"], "process")
+        self.assertNotIn("CANARY", fault.stdout + self.cli("report", found["id"]).stdout)
+        log = self.stream(found["id"], "--case", "bug", "--name", "sanitizer_log").stdout
+        self.assertIn(b"AddressSanitizer: heap-buffer-overflow", log)
+        self.assertNotIn(b"CANARY", log)
+
+    def test_a_stream_reaches_a_pipe_exactly_and_a_terminal_only_as_visible_text(self):
+        # Prints a window-title sequence, text with a backslash, and a clear-screen sequence.
+        (self.root / "cases.c").write_text('#include <stdio.h>\nint main(void) { fputs("\\033]0;title\\007plain \\\\ text\\n\\033[2J", stdout); return 0; }\n')
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn("title", checked.stdout)
+        report_id = json.loads(checked.stdout)["id"]
+        arguments = ["--case", "safe", "--name", "stdout"]
+        self.assertEqual(self.stream(report_id, *arguments).stdout, b"\x1b]0;title\x07plain \\ text\n\x1b[2J")
+        controller, terminal = pty.openpty()
+        try:
+            shown = subprocess.run([str(CLI), "--store", str(self.store), "stream", report_id, *arguments], cwd=self.root, stdin=subprocess.DEVNULL, stdout=terminal, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            # Read while this side still holds the terminal open: output
+            # that nobody read is discarded when its last holder closes it.
+            self.assertTrue(select.select([controller], [], [], 10)[0])
+            received = os.read(controller, 4096)
+        finally:
+            os.close(controller)
+            os.close(terminal)
+        self.assertEqual(received.replace(b"\r\n", b"\n"), b"\\x1b]0;title\\x07plain \\\\ text\n\\x1b[2J")
 
 
 if __name__ == "__main__":

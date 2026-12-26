@@ -1,0 +1,20 @@
+=================================================================
+==52773==ERROR: AddressSanitizer: strcpy-param-overlap: memory ranges [0x603000001c64,0x603000001c6d) and [0x603000001c60, 0x603000001c69) overlap
+    #0 0x000102871368 in strcpy+0x154 (libclang_rt.asan_osx_dynamic.dylib:arm64+0x4d368)
+    #1 0x0001021e092c in main asan_strcpy_overlap.c:27
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x603000001c64 is located 4 bytes inside of 32-byte region [0x603000001c60,0x603000001c80)
+allocated by thread T0 here:
+    #0 0x00010287940c in malloc+0x70 (libclang_rt.asan_osx_dynamic.dylib:arm64+0x5540c)
+    #1 0x0001021e08c4 in main asan_strcpy_overlap.c:23
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x603000001c60 is located 0 bytes inside of 32-byte region [0x603000001c60,0x603000001c80)
+allocated by thread T0 here:
+    #0 0x00010287940c in malloc+0x70 (libclang_rt.asan_osx_dynamic.dylib:arm64+0x5540c)
+    #1 0x0001021e08c4 in main asan_strcpy_overlap.c:23
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: AddressSanitizer: strcpy-param-overlap asan_strcpy_overlap.c:27 in main
+==52773==ABORTING

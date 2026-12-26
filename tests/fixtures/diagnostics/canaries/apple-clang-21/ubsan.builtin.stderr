@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_builtin.c:24:31: runtime error: passing zero to __builtin_clz(), which is not a valid argument
+    #0 0x000100b64928 in main ubsan_builtin.c:24
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-builtin-use /fixture/lab/canaries/ubsan_builtin.c:24:31 

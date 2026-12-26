@@ -1,0 +1,69 @@
+=================================================================
+==55616==ERROR: AddressSanitizer: container-overflow on address 0x603000001c74 at pc 0x000102da0bcc bp 0x00016d05f110 sp 0x00016d05f108
+READ of size 4 at 0x603000001c74 thread T0
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x102da0bc8"
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x000102da0bc8 in main+0x2c0 (/fixture/lab/build/llvm23/canary.asan.container-overflow-O1/program:arm64+0x100000bc8)
+    #1 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+0x603000001c74 is located 20 bytes inside of 32-byte region [0x603000001c60,0x603000001c80)
+allocated by thread T0 here:
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x1033e145c"
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x102da1718"
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x102da0d54"
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x102da0a1c"
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x0001033e145c in _Znwm+0x6c (/opt/homebrew/Cellar/llvm/23.1.3_1/lib/clang/23/lib/darwin/libclang_rt.asan_osx_dynamic.dylib:arm64+0x6545c)
+    #1 0x000102da1718 in std::__1::__split_buffer<int, std::__1::allocator<int>, std::__1::__split_buffer_pointer_layout>::__split_buffer[abi:nqe230103](unsigned long, unsigned long, std::__1::allocator<int>&)+0x4c (/fixture/lab/build/llvm23/canary.asan.container-overflow-O1/program:arm64+0x100001718)
+    #2 0x000102da0d54 in std::__1::vector<int, std::__1::allocator<int>>::reserve[abi:nqe230103](unsigned long)+0x11c (/fixture/lab/build/llvm23/canary.asan.container-overflow-O1/program:arm64+0x100000d54)
+    #3 0x000102da0a1c in main+0x114 (/fixture/lab/build/llvm23/canary.asan.container-overflow-O1/program:arm64+0x100000a1c)
+    #4 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+HINT: if you don't care about these errors you may set ASAN_OPTIONS=detect_container_overflow=0.
+Or if supported by the container library, pass -D__SANITIZER_DISABLE_CONTAINER_OVERFLOW__ to the compiler to disable  instrumentation.
+If you suspect a false positive see also: https://github.com/google/sanitizers/wiki/AddressSanitizerContainerOverflow.
+==55616==WARNING: Can't read from symbolizer at fd 3
+==55616==WARNING: atos failed to symbolize address "0x102da0bc8"
+SUMMARY: AddressSanitizer: container-overflow (/fixture/lab/build/llvm23/canary.asan.container-overflow-O1/program:arm64+0x100000bc8) in main+0x2c0
+Shadow bytes around the buggy address:
+  0x603000001980: fa fa 00 00 00 00 fa fa 00 00 00 00 fa fa 00 00
+  0x603000001a00: 00 00 fa fa 00 00 00 00 fa fa 00 00 00 00 fa fa
+  0x603000001a80: 00 00 00 00 fa fa 00 00 00 00 fa fa 00 00 00 00
+  0x603000001b00: fa fa 00 00 00 00 fa fa 00 00 00 00 fa fa 00 00
+  0x603000001b80: 00 00 fa fa 00 00 00 00 fa fa 00 00 00 06 fa fa
+=>0x603000001c00: 00 00 00 00 fa fa 00 00 00 00 fa fa 00 00[fc]fc
+  0x603000001c80: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x603000001d00: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x603000001d80: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x603000001e00: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x603000001e80: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+
+NOTE: the stack trace above identifies the code that *accessed* the poisoned memory.
+HINT: To identify the code that *poisoned* the memory, try the experimental setting ASAN_OPTIONS=poison_history_size=<size>.
+==55616==ABORTING

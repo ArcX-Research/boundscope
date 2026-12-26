@@ -1,0 +1,12 @@
+=================================================================
+==105==ERROR: AddressSanitizer: SEGV on unknown address 0xfffffffffffffff8 (pc 0xaaaad3a65ad4 bp 0xffffdf662610 sp 0xffffdf662600 T0)
+==105==The signal is caused by a READ memory access.
+    #0 0xaaaad3a65ad4 in call(void (*)()) /fixture/evidence staging/project/names.cpp:80:5
+    #1 0xaaaad3a65564 in main /fixture/evidence staging/project/names.cpp:107:9
+    #2 0xffff9e2284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffff9e228594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaad39867ac in _start (/fixture/work/program+0x367ac) (BuildId: c7f01f943a01777497d4e09f8d9c9ae1bc4b0f7d)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /fixture/evidence staging/project/names.cpp:80:5 in call(void (*)())
+==105==ABORTING

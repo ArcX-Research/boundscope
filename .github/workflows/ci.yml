@@ -17,6 +17,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
+    env:
+      # A test that needs one of these fails instead of printing SKIPPED.
+      BOUNDSCOPE_REQUIRE: clang-sanitizers,clang-cxx
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

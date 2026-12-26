@@ -1,0 +1,54 @@
+=================================================================
+==81==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020 at pc 0xaaaabd9d55c0 bp 0xffffc0c052d0 sp 0xffffc0c052c8
+READ of size 4 at 0x502000000020 thread T0
+    #0 0xaaaabd9d55bc in main::$_0::operator()(int) const /fixture/evidence staging/project/names.cpp:102:68
+    #1 0xaaaabd9d55bc in int std::__invoke_impl<int, main::$_0&, int>(std::__invoke_other, main::$_0&, int&&) /usr/bin/../lib/gcc/aarch64-linux-gnu/13/../../../../include/c++/13/bits/invoke.h:61:14
+    #2 0xaaaabd9d55bc in std::enable_if<is_invocable_r_v<int, main::$_0&, int>, int>::type std::__invoke_r<int, main::$_0&, int>(main::$_0&, int&&) /usr/bin/../lib/gcc/aarch64-linux-gnu/13/../../../../include/c++/13/bits/invoke.h:114:9
+    #3 0xaaaabd9d55bc in std::_Function_handler<int (int), main::$_0>::_M_invoke(std::_Any_data const&, int&&) /usr/bin/../lib/gcc/aarch64-linux-gnu/13/../../../../include/c++/13/bits/std_function.h:290:9
+    #4 0xaaaabd9d55bc in std::function<int (int)>::operator()(int) const /usr/bin/../lib/gcc/aarch64-linux-gnu/13/../../../../include/c++/13/bits/std_function.h:591:9
+    #5 0xaaaabd9d55bc in main /fixture/evidence staging/project/names.cpp:103:29
+    #6 0xffffb2a684c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #7 0xffffb2a68594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #8 0xaaaabd8f67ac in _start (/fixture/work/program+0x367ac) (BuildId: c7f01f943a01777497d4e09f8d9c9ae1bc4b0f7d)
+
+0x502000000020 is located 0 bytes after 16-byte region [0x502000000010,0x502000000020)
+allocated by thread T0 here:
+    #0 0xaaaabd9d2da8 in operator new[](unsigned long) (/fixture/work/program+0x112da8) (BuildId: c7f01f943a01777497d4e09f8d9c9ae1bc4b0f7d)
+    #1 0xaaaabd9d4fbc in main /fixture/evidence staging/project/names.cpp:85:18
+    #2 0xffffb2a684c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffffb2a68594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaabd8f67ac in _start (/fixture/work/program+0x367ac) (BuildId: c7f01f943a01777497d4e09f8d9c9ae1bc4b0f7d)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow /fixture/evidence staging/project/names.cpp:102:68 in main::$_0::operator()(int) const
+Shadow bytes around the buggy address:
+  0x501ffffffd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x502000000000: fa fa 00 00[fa]fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==81==ABORTING

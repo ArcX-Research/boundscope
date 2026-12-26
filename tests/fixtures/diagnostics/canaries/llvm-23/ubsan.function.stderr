@@ -1,0 +1,6 @@
+/fixture/lab/canaries/ubsan_function.c:38:26: runtime error: call to function takes_int through pointer to incorrect function type 'int (*)(char *)'
+ubsan_function.c:21: note: takes_int defined here
+    #0 0x0001002b8990 in main ubsan_function.c:38
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: function-type-mismatch /fixture/lab/canaries/ubsan_function.c:38:26 

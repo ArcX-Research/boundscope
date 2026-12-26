@@ -1,0 +1,2 @@
+ERROR: Invalid value for bool option: 'maybe'
+AddressSanitizer: ERROR: Flag parsing failed.

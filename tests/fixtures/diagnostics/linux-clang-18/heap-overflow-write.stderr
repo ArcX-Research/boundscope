@@ -1,0 +1,50 @@
+=================================================================
+==15==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020 at pc 0xaaaaada90c80 bp 0xfffff224b6b0 sp 0xfffff224b6a8
+WRITE of size 4 at 0x502000000020 thread T0
+    #0 0xaaaaada90c7c in write_past_end /fixture/evidence staging/project/faults.c:15:18
+    #1 0xaaaaada90b24 in main /fixture/evidence staging/project/faults.c:77:9
+    #2 0xffff8faf84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffff8faf8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaaad9b452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+0x502000000020 is located 0 bytes after 16-byte region [0x502000000010,0x502000000020)
+allocated by thread T0 here:
+    #0 0xaaaaada53144 in malloc (/fixture/work/program+0xd3144) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+    #1 0xaaaaada909dc in main /fixture/evidence staging/project/faults.c:73:43
+    #2 0xffff8faf84c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffff8faf8594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaaad9b452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow /fixture/evidence staging/project/faults.c:15:18 in write_past_end
+Shadow bytes around the buggy address:
+  0x501ffffffd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x502000000000: fa fa 00 00[fa]fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==15==ABORTING

@@ -1,0 +1,12 @@
+/fixture/lab/canaries/ubsan_missing_return.cpp:22:38: runtime error: execution reached the end of a value-returning function without returning a value
+==71082==WARNING: Can't read from symbolizer at fd 3
+==71082==WARNING: atos failed to symbolize address "0x100f44954"
+==71082==WARNING: Can't read from symbolizer at fd 3
+==71082==WARNING: atos failed to symbolize address "0x100f448e4"
+==71082==WARNING: Can't read from symbolizer at fd 3
+==71082==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x000100f44954 in classify(int)+0x20 (/fixture/lab/build/llvm23/canary.ubsan.missing-return-O1/program:arm64+0x100000954)
+    #1 0x000100f448e4 in main+0x9c (/fixture/lab/build/llvm23/canary.ubsan.missing-return-O1/program:arm64+0x1000008e4)
+    #2 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: missing-return /fixture/lab/canaries/ubsan_missing_return.cpp:22:38 

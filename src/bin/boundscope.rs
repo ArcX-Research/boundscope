@@ -1,6 +1,14 @@
-use boundscope::{Result, engine::Engine, report::Store, trace};
-use clap::{Parser, Subcommand};
+use boundscope::{
+    Result,
+    engine::{self, Engine},
+    instrument::Profile,
+    report::Store,
+    stream::{StreamName, StreamRef, StreamSource},
+    trace,
+};
+use clap::{Args as Arguments, Parser, Subcommand};
 use std::{
+    io::{IsTerminal, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -26,8 +34,10 @@ struct Args {
 enum Action {
     /// Review registered programs, inputs and execution limits.
     ListTargets,
-    /// Compile and run a trusted registered target with ASan and UBSan.
+    /// Compile and run a trusted registered target under its sanitizer profiles.
     Check { target: String },
+    /// Analyze a registered target's source without executing it.
+    Analyze { target: String },
     /// Run the original definition against current source; preserve the baseline.
     Retest { report_id: String },
     /// Inspect a saved report and verify its source/input fingerprints.
@@ -36,6 +46,18 @@ enum Action {
     ListReports {
         #[arg(long, default_value_t = 20)]
         limit: usize,
+    },
+    /// Print one captured output stream of a saved report as raw bytes.
+    Stream {
+        report_id: String,
+        #[command(flatten)]
+        source: Source,
+        /// stdout, stderr or sanitizer_log.
+        #[arg(long)]
+        name: StreamName,
+        /// The profile whose run to read; needed when several recorded the stream.
+        #[arg(long)]
+        profile: Option<Profile>,
     },
     /// Inspect execution phases, including attempts that failed before a report.
     Trace { trace_id: String },
@@ -46,77 +68,252 @@ enum Action {
     },
 }
 
-fn execute(args: Args, cancel: &AtomicBool) -> Result<i32> {
-    let (value, exit) = match args.command {
+/// The process whose output to print: exactly one of these.
+#[derive(Arguments)]
+#[group(required = true, multiple = false)]
+struct Source {
+    /// A case, by its ID.
+    #[arg(long)]
+    case: Option<String>,
+    /// The build of the target.
+    #[arg(long)]
+    build: bool,
+    /// A run of the profile's control program, by its mode.
+    #[arg(long)]
+    control: Option<String>,
+    /// The build of the profile's control program.
+    #[arg(long)]
+    control_build: bool,
+}
+
+impl Source {
+    fn stream(self) -> StreamSource {
+        match (self.case, self.control, self.control_build) {
+            (Some(case), ..) => StreamSource::Case(case),
+            (None, Some(mode), _) => StreamSource::Control(mode),
+            (None, None, true) => StreamSource::ControlBuild,
+            (None, None, false) => StreamSource::Build,
+        }
+    }
+}
+
+/// What a command prints: a JSON document, or the exact bytes of a stream.
+enum Printed {
+    Json(serde_json::Value),
+    Raw(Vec<u8>),
+}
+
+/// A stream as a terminal may show it. What a program printed can hold
+/// sequences that move the cursor, rewrite lines already shown or set the
+/// window title. Printable ASCII, newlines and tabs are kept; every other
+/// byte is shown as `\xNN`, and a backslash is doubled so that the shown form
+/// is unambiguous.
+fn visible(bytes: &[u8]) -> Vec<u8> {
+    let mut shown = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'\\' => shown.extend(b"\\\\"),
+            b'\n' | b'\t' | 0x20..=0x7e => shown.push(byte),
+            _ => shown.extend(format!("\\x{byte:02x}").bytes()),
+        }
+    }
+    shown
+}
+
+/// The whole of one stream. Without `--profile`, the only profile that
+/// recorded it.
+fn stream(
+    store: &Store,
+    report_id: &str,
+    source: StreamSource,
+    name: StreamName,
+    profile: Option<Profile>,
+) -> Result<Vec<u8>> {
+    let report = store.load(report_id)?;
+    let recorded: Vec<StreamRef> = report
+        .evidence
+        .streams()
+        .into_iter()
+        .map(|(reference, _)| reference)
+        .filter(|reference| {
+            reference.source == source
+                && reference.name == name
+                && profile.is_none_or(|profile| reference.profile == profile)
+        })
+        .collect();
+    match recorded.as_slice() {
+        [reference] => {
+            let page = store.read_stream(report_id, reference, 0, usize::MAX)?;
+            if page.truncated_capture {
+                diagnostic("boundscope: this capture was cut at its limit\n");
+            }
+            Ok(page.bytes)
+        }
+        [] => Err(format!("report {report_id}: no such stream was recorded")),
+        _ => Err(format!(
+            "report {report_id}: several profiles recorded this stream; choose one with --profile"
+        )),
+    }
+}
+
+/// Run one command. Commands that only read open an existing store and never
+/// create one; commands that execute create it.
+fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
+    let json = |value: &dyn erased::Json| value.to_json();
+    let (value, code) = match args.command {
+        Action::Stream {
+            report_id,
+            source,
+            name,
+            profile,
+        } => {
+            let bytes = stream(
+                &Store::open(&args.store)?,
+                &report_id,
+                source.stream(),
+                name,
+                profile,
+            )?;
+            return Ok((Printed::Raw(bytes), 0));
+        }
+        Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
         Action::Trace { trace_id } => (
-            serde_json::to_value(trace::load(&Store::open(&args.store)?, &trace_id)?)
-                .map_err(|e| e.to_string())?,
+            json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,
             0,
         ),
         Action::ListTraces { limit } => (
-            serde_json::json!({"traces":trace::list(&Store::open(&args.store)?, limit)?}),
+            serde_json::json!({"traces": trace::list(&Store::open(&args.store)?, limit)?}),
             0,
         ),
-        Action::Report { report_id } => (
-            serde_json::to_value(Store::open(&args.store)?.load(&report_id)?)
-                .map_err(|e| e.to_string())?,
-            0,
-        ),
+        Action::Report { report_id } => {
+            (json(&Store::open(&args.store)?.load_any(&report_id)?)?, 0)
+        }
         Action::ListReports { limit } => (
-            serde_json::json!({"reports":Store::open(&args.store)?.list(limit)?}),
+            serde_json::json!({"reports": Store::open(&args.store)?.list(limit)?}),
             0,
         ),
-        action => {
-            let engine = Engine::new(args.config, args.store)?;
-            match action {
-                Action::ListTargets => (engine.list_targets()?, 0),
-                Action::Check { target } => {
-                    eprintln!(
-                        "Building and checking the registered target; Ctrl-C cancels the active process group."
-                    );
-                    let report = engine.check(&target, cancel)?;
-                    let code = match report.outcome.as_str() {
-                        "no_errors_observed" => 0,
-                        "findings_observed" => 1,
-                        _ => 2,
-                    };
-                    (report.summary(), code)
-                }
-                Action::Retest { report_id } => {
-                    eprintln!("Retesting against current source; the baseline stays unchanged.");
-                    let report = engine.retest(&report_id, cancel)?;
-                    let code = match report.outcome.as_str() {
-                        "no_errors_observed" => 0,
-                        "findings_observed" => 1,
-                        _ => 2,
-                    };
-                    (report.summary(), code)
-                }
-                _ => unreachable!(),
-            }
+        Action::Check { target } => {
+            eprintln!(
+                "Building and checking the registered target; Ctrl-C cancels the active process group."
+            );
+            let report = Engine::new(args.config, args.store)?.check(&target, cancel)?;
+            (report.summary(), report.outcome.exit_code())
+        }
+        Action::Analyze { target } => {
+            let report = Engine::new(args.config, args.store)?.analyze(&target, cancel)?;
+            (report.summary(), report.outcome.exit_code())
+        }
+        Action::Retest { report_id } => {
+            eprintln!("Retesting against current source; the baseline stays unchanged.");
+            let report = Engine::new(args.config, args.store)?.retest(&report_id, cancel)?;
+            (report.summary(), report.outcome.exit_code())
         }
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-    );
-    Ok(exit)
+    Ok((Printed::Json(value), code))
+}
+
+mod erased {
+    /// Any serializable result, turned into a JSON value with a text error.
+    pub trait Json {
+        fn to_json(&self) -> boundscope::Result<serde_json::Value>;
+    }
+
+    impl<T: serde::Serialize> Json for T {
+        fn to_json(&self) -> boundscope::Result<serde_json::Value> {
+            serde_json::to_value(self).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn diagnostic(message: &str) {
+    let mut err = std::io::stderr().lock();
+    if err.is_terminal() {
+        let _ = err.write_all(&visible(message.as_bytes()));
+    } else {
+        let _ = err.write_all(message.as_bytes());
+    }
 }
 
 fn main() {
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|error| {
+        if !error.use_stderr() {
+            error.exit();
+        }
+        diagnostic(&error.to_string());
+        std::process::exit(error.exit_code());
+    });
     let cancel = Arc::new(AtomicBool::new(false));
-    let signal = cancel.clone();
-    if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
-        eprintln!("boundscope: cannot install cancellation handler: {e}");
-        std::process::exit(2);
+    // Read commands have no active process to cancel. Leave their signal
+    // handling alone so even a blocked write can be interrupted.
+    let executing = matches!(
+        args.command,
+        Action::Check { .. } | Action::Retest { .. } | Action::Analyze { .. }
+    );
+    if executing {
+        let signal = cancel.clone();
+        if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
+            diagnostic(&format!(
+                "boundscope: cannot install cancellation handler: {e}\n"
+            ));
+            std::process::exit(2);
+        }
     }
     let exit = match execute(args, &cancel) {
-        Ok(code) => code,
+        Ok((printed, code)) => {
+            let mut out = std::io::stdout().lock();
+            let written = match printed {
+                Printed::Json(value) => {
+                    let text =
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                    writeln!(out, "{text}")
+                }
+                // A stream is evidence: a file or a pipe receives its bytes
+                // exactly as captured. A terminal would act on them.
+                Printed::Raw(bytes) if out.is_terminal() => out.write_all(&visible(&bytes)),
+                Printed::Raw(bytes) => out.write_all(&bytes),
+            };
+            if let Err(error) = written.and_then(|()| out.flush()) {
+                diagnostic(&format!(
+                    "boundscope: could not write the result to standard output: {error}\n"
+                ));
+                // Checks and retests have a saved verdict. For read-only
+                // commands the write itself is the entire result.
+                if !executing {
+                    std::process::exit(2);
+                }
+            }
+            code
+        }
         Err(error) => {
-            eprintln!("boundscope: {error}");
+            diagnostic(&format!("boundscope: {error}\n"));
             2
         }
     };
     std::process::exit(exit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible;
+
+    #[test]
+    fn a_stream_shown_on_a_terminal_keeps_text_and_shows_every_other_byte() {
+        assert_eq!(
+            visible(b"plain text\n\tindented ~\n"),
+            b"plain text\n\tindented ~\n"
+        );
+        // An escape sequence, a carriage return, a C1 control in UTF-8 and a
+        // right-to-left override reach the terminal as visible text.
+        assert_eq!(
+            visible(b"\x1b]0;title\x07\rA\xc2\x9bB\xe2\x80\xae\x00\x7f"),
+            b"\\x1b]0;title\\x07\\x0dA\\xc2\\x9bB\\xe2\\x80\\xae\\x00\\x7f"
+        );
+        // The shown form cannot be mistaken for bytes that were printed.
+        assert_eq!(visible(b"\\x1b"), b"\\\\x1b");
+        assert!(
+            visible(&(0..=255).collect::<Vec<u8>>())
+                .iter()
+                .all(|byte| { matches!(byte, b'\n' | b'\t' | 0x20..=0x7e) })
+        );
+    }
 }

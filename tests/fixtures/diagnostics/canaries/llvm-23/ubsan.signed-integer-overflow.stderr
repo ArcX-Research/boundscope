@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_signed_overflow.c:27:21: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+    #0 0x0001042a48d8 in main ubsan_signed_overflow.c:27
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: signed-integer-overflow /fixture/lab/canaries/ubsan_signed_overflow.c:27:21 

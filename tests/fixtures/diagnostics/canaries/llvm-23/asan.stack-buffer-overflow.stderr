@@ -1,0 +1,47 @@
+=================================================================
+==46363==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x000103b50030 at pc 0x000102154aa4 bp 0x00016dcab100 sp 0x00016dcab0f8
+READ of size 4 at 0x000103b50030 thread T0
+    #0 0x000102154aa0 in load asan_stack_buffer_overflow.c:22
+    #1 0x000102154988 in main asan_stack_buffer_overflow.c:30
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+Address 0x000103b50030 is located in stack of thread T0 at offset 48 in frame
+    #0 0x000102154864 in main asan_stack_buffer_overflow.c:25
+
+  This frame has 1 object(s):
+    [32, 48) 'frame' (line 27) <== Memory access at offset 48 overflows this variable
+HINT: this may be a false positive if your program uses some custom stack unwind mechanism, swapcontext or vfork
+      (longjmp and C++ exceptions *are* supported)
+SUMMARY: AddressSanitizer: stack-buffer-overflow asan_stack_buffer_overflow.c:22 in load
+Shadow bytes around the buggy address:
+  0x000103b4fd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b4fe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b4fe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b4ff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b4ff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x000103b50000: f1 f1 f1 f1 00 00[f3]f3 00 00 00 00 00 00 00 00
+  0x000103b50080: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b50100: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b50180: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b50200: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000103b50280: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==46363==ABORTING

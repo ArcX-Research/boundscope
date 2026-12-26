@@ -1,0 +1,6 @@
+/fixture/evidence staging/project/faults.c:49:20: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+    #0 0x000104734e98 in add_one /fixture/evidence staging/project/faults.c:49:20
+    #1 0x000104734a4c in main /fixture/evidence staging/project/faults.c:93:24
+    #2 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: signed-integer-overflow /fixture/evidence staging/project/faults.c:49:20 

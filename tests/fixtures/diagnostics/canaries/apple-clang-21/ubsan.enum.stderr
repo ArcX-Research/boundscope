@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_enum.cpp:28:17: runtime error: load of value 7, which is not a valid value for type 'volatile Color'
+    #0 0x00010286cb00 in main ubsan_enum.cpp:28
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-enum-load /fixture/lab/canaries/ubsan_enum.cpp:28:17 

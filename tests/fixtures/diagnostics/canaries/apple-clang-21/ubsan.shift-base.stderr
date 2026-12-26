@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_shift_base.c:25:24: runtime error: left shift of negative value -1
+    #0 0x000102aac93c in main ubsan_shift_base.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-shift-base /fixture/lab/canaries/ubsan_shift_base.c:25:24 

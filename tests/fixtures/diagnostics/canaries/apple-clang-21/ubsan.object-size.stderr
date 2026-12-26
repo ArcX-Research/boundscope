@@ -1,0 +1,8 @@
+/fixture/lab/canaries/ubsan_object_size.c:29:42: runtime error: member access within address 0x000107585020 with insufficient space for an object of type 'struct large'
+0x000107585020: note: pointer points here
+ 01 00 00 00  01 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  01 00 00 00 00 00 00 00  00 00 00 00
+              ^ 
+    #0 0x000104fc0988 in main ubsan_object_size.c:29
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: insufficient-object-size /fixture/lab/canaries/ubsan_object_size.c:29:42 

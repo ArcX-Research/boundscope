@@ -1,0 +1,9 @@
+/fixture/lab/canaries/ubsan_vptr.cpp:36:22: runtime error: downcast of address 0x6020000000b0 which does not point to an object of type 'Square'
+0x6020000000b0: note: object is of type 'Circle'
+ 00 00 00 00  b8 40 b0 04 01 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00
+              ^~~~~~~~~~~~~~~~~~~~~~~
+              vptr for 'Circle'
+    #0 0x000104b00b90 in main ubsan_vptr.cpp:36
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: dynamic-type-mismatch /fixture/lab/canaries/ubsan_vptr.cpp:36:22 
