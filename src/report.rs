@@ -775,10 +775,33 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
         return Err("saved snapshot file list mismatch".into());
     }
     verify_directory(dir, &report.files, &definition.target.include_dirs, true)?;
+    // Index the validated stream records by digest so the header check runs
+    // on the exact bytes being verified, with no second open or retained logs.
+    let checks = match &report.evidence {
+        Evidence::Cases(evidence) => evidence.header_checks(),
+        _ => Vec::new(),
+    };
+    let mut headers: BTreeMap<&str, bool> = checks
+        .iter()
+        .flat_map(|(streams, _)| [&streams.stdout, &streams.stderr])
+        .filter(|record| record.bytes > 0)
+        .map(|record| (record.sha256.as_str(), false))
+        .collect();
     for file in &report.files {
         let data = dir.read(&file.path, file.bytes)?;
         if data.len() != file.bytes || digest(&data) != file.sha256 {
             return Err("saved evidence fingerprint mismatch".into());
+        }
+        if let Some(printed) = headers.get_mut(file.sha256.as_str()) {
+            *printed = crate::instrument::report_header(&data);
+        }
+    }
+    for (streams, expected) in checks {
+        let printed = [&streams.stdout, &streams.stderr]
+            .iter()
+            .any(|record| headers.get(record.sha256.as_str()) == Some(&true));
+        if printed != expected {
+            return Err("saved observation contradicts captured output".into());
         }
     }
     report.evidence.verify(&report)?;

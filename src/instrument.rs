@@ -778,7 +778,7 @@ fn positions<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = u
 /// text, so it is never a finding and none of it is kept outside the stream
 /// files. It lowers a result and cannot raise one: a run whose output holds
 /// it is not counted as clean.
-fn report_header(output: &[u8]) -> bool {
+pub(crate) fn report_header(output: &[u8]) -> bool {
     let named = positions(output, b"Sanitizer:").any(|at| {
         let name = output[..at]
             .iter()

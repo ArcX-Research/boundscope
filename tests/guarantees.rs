@@ -1308,3 +1308,52 @@ fn saved_metadata_stream_facts_and_safety_claims_must_match_the_writer() {
         assert_eq!(listed[0]["error"], message);
     }
 }
+
+#[test]
+fn saved_quiet_cases_and_clean_controls_require_quiet_captured_output() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe")]);
+    let report = fixture.check();
+    let dir = fixture.saved(&report.id);
+    let path = dir.join("report.json");
+    let original = fs::read(&path).unwrap();
+    let outside = |message: &str| {
+        let error = fixture.store().load(&report.id).expect_err(message);
+        assert!(error.contains("captured output"), "{error}");
+        fs::write(&path, &original).unwrap();
+    };
+    // No header is present. An edit cannot turn ordinary stdout into evidence
+    // of a report outside the channel.
+    common::rewrite_report(&dir, |d| {
+        d["outcome"] = json!("incomplete");
+        d["execution"] = json!("incomplete");
+        let profile = &mut d["evidence"]["profiles"][0];
+        profile["status"] = json!("incomplete");
+        profile["cases"][0]["status"] = json!("execution_failed");
+        profile["cases"][0]["reason"] = json!("report_outside_channel");
+    });
+    outside("missing header");
+
+    // A quiet control with a printed report must not support a clean result,
+    // even when both the manifest and the stream record name these bytes.
+    let header = b"x.c:1:2: runtime error: synthetic\n";
+    let stream = "streams/asan-ubsan/controls/clean.stdout";
+    fs::write(dir.join(stream), header).unwrap();
+    common::rewrite_report(&dir, |d| {
+        let record = boundscope::stream::StreamRecord::of(header, false);
+        let control = d["evidence"]["profiles"][0]["controls"]["runs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|run| run["mode"] == "clean")
+            .unwrap();
+        control["streams"]["stdout"] = json!(record);
+        d["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path": stream, "bytes": record.bytes, "sha256": record.sha256}));
+    });
+    outside("header in clean control stdout");
+}

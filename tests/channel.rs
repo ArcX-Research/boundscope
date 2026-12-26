@@ -273,6 +273,27 @@ fn a_report_printed_outside_the_channel_is_never_clean_and_never_a_finding() {
     );
     fixture.store().load(&report.id).unwrap();
     assert!(fixture.leftovers().is_empty());
+
+    // The worker's real ASan report is still present in stderr. Editing
+    // only the verdicts in report.json cannot make that observation quiet.
+    common::rewrite_report(&fixture.saved(&report.id), |d| {
+        d["outcome"] = json!("no_errors_observed");
+        d["execution"] = json!("complete");
+        let profile = &mut d["evidence"]["profiles"][0];
+        profile["status"] = json!("complete");
+        profile["cases"][0]["status"] = json!("no_error_observed");
+        profile["cases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reason");
+    });
+    let error = fixture.store().load(&report.id).unwrap_err();
+    assert!(error.contains("captured output"), "{error}");
+    assert!(
+        fixture.store().list(20).unwrap()[0]
+            .get("outcome")
+            .is_none()
+    );
 }
 
 #[test]

@@ -757,6 +757,30 @@ fn consistent_build(build: &BuildRecord, limit: usize) -> bool {
 }
 
 impl Evidence {
+    /// Streams whose contents can contradict a saved observation. The
+    /// boolean says whether stdout or stderr must contain a report header.
+    /// Positive controls and actual findings rely on the private channel.
+    pub(crate) fn header_checks(&self) -> Vec<(&Streams, bool)> {
+        let mut checks = Vec::new();
+        for run in &self.profiles {
+            if let Some(controls) = &run.controls {
+                for control in &controls.runs {
+                    if control.verified && control.expected.is_none() {
+                        checks.push((&control.streams, false));
+                    }
+                }
+            }
+            for case in &run.cases {
+                if case.status == CaseStatus::NoErrorObserved {
+                    checks.push((&case.streams, false));
+                } else if case.reason == Some(Reason::ReportOutsideChannel) {
+                    checks.push((&case.streams, true));
+                }
+            }
+        }
+        checks
+    }
+
     /// Every captured stream this evidence records, with its address.
     pub fn streams(&self) -> Vec<(StreamRef, &StreamRecord)> {
         let mut streams = Vec::new();
@@ -802,8 +826,8 @@ impl Evidence {
 
     /// Reject evidence that does not belong to the report's definition, or
     /// that does not support the outcome and execution the report states.
-    /// Only relations that hold in every version are checked: saved logs are
-    /// never parsed again, so a later parser cannot invalidate old evidence.
+    /// The full sanitizer diagnostic is never parsed again. The store checks
+    /// stdout and stderr for report headers as it reads the evidence.
     pub fn verify(&self, report: &Report) -> Result<()> {
         let mismatch = |what: &str| Err(format!("saved evidence is inconsistent: {what}"));
         let target = &report.definition.target;
