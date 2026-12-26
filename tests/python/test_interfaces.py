@@ -225,6 +225,27 @@ class Interfaces(unittest.TestCase):
         capture = self.stream(json.loads(checked.stdout)["id"], "--case", "large", "--name", "stdout")
         self.assertEqual((capture.returncode, capture.stdout), (0, b"x" * 1024))
         self.assertEqual(capture.stderr, b"boundscope: this capture was cut at its limit\n")
+        session = self.session()
+        session.initialize()
+        offset = 0
+        observed = b""
+        while offset is not None:
+            params = {"report_id": json.loads(checked.stdout)["id"], "case": "large",
+                      "stream": {"of": "case", "name": "stdout", "offset": offset, "max_bytes": 255}}
+            session.send("tools/call", {"name":"get_report", "arguments":params}, 2)
+            response = session.receive(2)["result"]
+            self.assertFalse(response["isError"])
+            self.assertEqual(json.loads(response["content"][0]["text"]), response["structuredContent"])
+            page = response["structuredContent"]["untrusted"]
+            self.assertEqual((page["total_bytes"], page["offset"]), (1024, len(observed)))
+            self.assertTrue(page["capture_truncated"])
+            observed += page["text"].encode()
+            offset = page["next_offset"]
+        self.assertEqual(observed, capture.stdout)
+        for size in [0, 16385]:
+            params["stream"]["max_bytes"] = size
+            session.send("tools/call", {"name":"get_report", "arguments":params}, 3)
+            self.assertTrue(session.receive(3)["result"]["isError"])
 
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):
@@ -315,7 +336,9 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(session.receive(2)["error"]["code"], -32600)
         session.initialize()
         session.send("tools/list", {}, 3)
-        self.assertEqual(len(session.receive(3)["result"]["tools"]), 7)
+        tools = session.receive(3)["result"]["tools"]
+        self.assertEqual(len(tools), 7)
+        self.assertTrue(all(tool["outputSchema"]["type"] == "object" for tool in tools))
         session.raw('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_checks","arguments":{"target":"fixture","target":"other"}}}\n')
         self.assertEqual(session.receive(None)["error"]["code"], -32700)
         self.assertFalse(list(self.store.glob("traces/*.jsonl")))
@@ -551,6 +574,19 @@ int main(int argc, char **argv) {
         self.assertEqual(len(printed), 18)
         for text in printed:
             self.assertNotIn("CANARY", text)
+        # The only MCP view containing the marker is the explicit stream.
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,
+                     "stream":{"of":"case","name":"stdout"},"case":"quiet"}}, 80)
+        result = session.receive(80)["result"]
+        self.assertEqual(json.loads(result["content"][0]["text"]),result["structuredContent"])
+        payload = result["structuredContent"]
+        self.assertIn(marker,payload["untrusted"].pop("text"))
+        self.assertNotIn(marker,json.dumps(payload))
+        session.send("tools/call", {"name":"get_report","arguments":{"report_id":report_id,marker:marker}}, 81)
+        rejected = session.receive(81)["result"]
+        self.assertTrue(rejected["isError"])
+        self.assertNotIn(marker,json.dumps(rejected))
+        self.assertEqual(json.loads(rejected["content"][0]["text"])["error"]["code"], "invalid_arguments")
         # The text is where output belongs: in the stream files, on request.
         for name in ("stdout", "stderr"):
             captured = self.stream(report_id, "--case", "quiet", "--name", name)

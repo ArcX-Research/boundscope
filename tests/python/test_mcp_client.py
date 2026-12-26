@@ -52,7 +52,7 @@ async def main():
                 assert baseline["findings"][0]["cases"] == ["boundary"], baseline
                 assert baseline["profiles"][0]["controls"] == "verified", baseline
                 assert baseline["profiles"][0]["cases"][0]["status"] == "sanitizer_error", baseline
-                inspected = await session.call_tool("get_report", {"report_id": baseline["id"]})
+                inspected = await session.call_tool("get_report", {"report_id": baseline["id"], "detail": "full"})
                 assert not inspected.is_error
                 saved_case = inspected.structured_content["evidence"]["profiles"][0]["cases"][0]
                 assert saved_case["findings"][0]["sanitizer"] == "AddressSanitizer", saved_case
