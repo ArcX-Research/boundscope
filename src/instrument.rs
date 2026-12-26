@@ -1001,6 +1001,19 @@ impl ControlRun {
 }
 
 impl Controls {
+    /// The writer attempts every mode in order when a control program
+    /// was built. Dropping one failed mode must not verify a profile.
+    pub(crate) fn match_profile(&self, profile: Profile) -> bool {
+        if self.build.program_sha256.is_none() {
+            return self.runs.is_empty();
+        }
+        let expected = spec(profile).controls;
+        self.runs.len() == expected.len()
+            && self.runs.iter().zip(expected).all(|(run, mode)| {
+                run.mode == mode.mode && run.expected.as_deref() == mode.expected
+            })
+    }
+
     /// The status the recorded runs support: the control was built, at least
     /// one fault was reported, at least one clean run stayed clean, and no
     /// run failed. A saved report must agree.
@@ -1038,7 +1051,7 @@ const CONTROL_LIMITS: Limits = Limits {
 /// Limits for a profile's control: the target's, and never less than
 /// [`CONTROL_LIMITS`]. A target's limits describe the target; a control cut
 /// short by a limit meant for a fast case would read as a broken instrument.
-fn control_limits(target: &Limits) -> Limits {
+pub(crate) fn control_limits(target: &Limits) -> Limits {
     Limits {
         build_timeout_ms: target.build_timeout_ms.max(CONTROL_LIMITS.build_timeout_ms),
         test_timeout_ms: target.test_timeout_ms.max(CONTROL_LIMITS.test_timeout_ms),

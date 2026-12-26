@@ -80,7 +80,7 @@ fn unix_ms() -> Result<u64> {
 }
 
 /// Limitations that hold for every operation, generated from what applied.
-fn common_limitations(isolation: &Isolation) -> Vec<Limitation> {
+pub(crate) fn common_limitations(isolation: &Isolation) -> Vec<Limitation> {
     let sandbox = match isolation.facts().policy {
         _ if isolation.sandboxed() => None,
         Policy::Off => Some(Limitation::NotSandboxed),
@@ -308,7 +308,7 @@ impl Engine {
         // published only if what was snapshotted, built and used to build is
         // still what was recorded.
         trace.phase(Phase::Verification, None)?;
-        staging.verify()?;
+        staging.verify_with_includes(&target.include_dirs)?;
         for program in &verdict.programs {
             program.verify()?;
         }

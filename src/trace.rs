@@ -8,7 +8,7 @@ use crate::{
     instrument::Profile,
     model::OperationKind,
     process::{ProcessResult, Termination},
-    report::{Store, private_dir, valid_report_id},
+    report::{Store, private_dir, valid_origin, valid_report_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -336,8 +336,7 @@ fn read(store: &Store, id: &str) -> Result<TraceView> {
         if events.len() >= EVENT_LIMIT || state != "unfinished" {
             return Err("trace has too many records or records after completion".into());
         }
-        let record: Record =
-            serde_json::from_slice(line).map_err(|e| format!("invalid trace record: {e}"))?;
+        let record: Record = serde_json::from_slice(line).map_err(|_| "invalid trace record")?;
         // One file holds one schema; a v1 file holds only what v1 could write.
         let schema_matches = match events.first() {
             Some(first) => record.schema == first.schema,
@@ -357,6 +356,14 @@ fn read(store: &Store, id: &str) -> Result<TraceView> {
             return Err("trace must start with exactly one started event".into());
         }
         match &record.detail {
+            Event::Started {
+                tool_version,
+                os,
+                architecture,
+                ..
+            } if !valid_origin(tool_version, os, architecture) => {
+                return Err("invalid trace origin".into());
+            }
             Event::ReportSaved { report_id: saved } => {
                 if saved != id {
                     return Err("trace/report identity mismatch".into());
@@ -674,6 +681,24 @@ mod tests {
             fs::write(&path, text).unwrap();
             assert!(load(&store, id).is_err());
         };
+        for schema in [SCHEMA_V1, SCHEMA] {
+            for value in ["0.1.0", "linux", "aarch64"] {
+                for invalid in ["", r"UNTRUSTED\n\u001b[2J", &"A".repeat(512)] {
+                    let detail = started.replace(value, invalid);
+                    rejected(line(schema, 0, &detail));
+                    let error = load(&store, id).unwrap_err();
+                    assert!(!error.contains("UNTRUSTED"));
+                    assert_eq!(list(&store, 20).unwrap()[0]["error"], error);
+                }
+            }
+            for value in ["operation", "check"] {
+                let detail = started.replace(value, "UNTRUSTED\\n\\u001b[2J");
+                rejected(line(schema, 0, &detail));
+                let error = load(&store, id).unwrap_err();
+                assert!(!error.contains("UNTRUSTED"));
+                assert_eq!(list(&store, 20).unwrap()[0]["error"], error);
+            }
+        }
         // A later record with another schema, in either direction.
         rejected([line(SCHEMA_V1, 0, started), line(SCHEMA, 1, compiler)].concat());
         rejected([line(SCHEMA, 0, started), line(SCHEMA_V1, 1, compiler)].concat());

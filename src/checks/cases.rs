@@ -512,7 +512,7 @@ pub fn compare(target: &Target, earlier: &Evidence, current: &Evidence) -> Compa
 }
 
 /// What this evidence does not establish, generated from what ran.
-fn limitations(evidence: &Evidence) -> Vec<Limitation> {
+pub(crate) fn limitations(evidence: &Evidence) -> Vec<Limitation> {
     let ran = |profile: Profile| {
         evidence.profiles.iter().any(|run| {
             run.profile == profile
@@ -703,6 +703,59 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
     })
 }
 
+// Output is capped across the two pipes together. A final drain after
+// cancellation or timeout can also hit the cap without changing termination.
+fn consistent_capture(
+    streams: &Streams,
+    termination: Termination,
+    exit: Option<i32>,
+    signal: Option<i32>,
+    limit: usize,
+) -> bool {
+    let truncated = streams.stdout.truncated;
+    let Some(bytes) = streams.stdout.bytes.checked_add(streams.stderr.bytes) else {
+        return false;
+    };
+    let terminated = match termination {
+        Termination::Exited => !truncated && (exit.is_some() != signal.is_some()),
+        Termination::OutputLimit => truncated,
+        Termination::SupervisorError => !truncated,
+        _ => true,
+    };
+    terminated
+        && !(exit.is_some() && signal.is_some())
+        && exit.is_none_or(|code| (0..=255).contains(&code))
+        && signal.is_none_or(|number| number > 0)
+        && streams.stderr.truncated == truncated
+        && (!truncated || bytes == limit)
+        && (termination == Termination::SupervisorError || bytes <= limit)
+        && streams.sanitizer_log.as_ref().is_none_or(|log| {
+            let limit = limit.max(instrument::LOG_BYTES);
+            log.bytes <= limit && (!log.truncated || log.bytes == limit)
+        })
+}
+
+fn consistent_process(process: &ProcessResult, streams: &Streams, limit: usize) -> bool {
+    process.output_truncated == streams.stdout.truncated
+        && streams.stdout.bytes.checked_add(streams.stderr.bytes) == Some(process.captured_bytes)
+        && consistent_capture(
+            streams,
+            process.termination,
+            process.exit_code,
+            process.signal,
+            limit,
+        )
+}
+
+fn consistent_build(build: &BuildRecord, limit: usize) -> bool {
+    build.streams.sanitizer_log.is_none()
+        && consistent_process(&build.process, &build.streams, limit)
+        && build
+            .program_sha256
+            .as_ref()
+            .is_none_or(|value| build.process.succeeded() && crate::report::valid_digest(value))
+}
+
 impl Evidence {
     /// Every captured stream this evidence records, with its address.
     pub fn streams(&self) -> Vec<(StreamRef, &StreamRecord)> {
@@ -775,9 +828,20 @@ impl Evidence {
                 return mismatch("a case input differs from its definition");
             }
         }
-        if self.profiles.len() != plan.profiles.len() {
+        let required = target.profiles.iter().map(|profile| (*profile, true));
+        let optional = target
+            .optional_profiles
+            .iter()
+            .map(|profile| (*profile, false));
+        if self.profiles.len() != plan.profiles.len()
+            || !required
+                .chain(optional)
+                .eq(plan.profiles.iter().map(|p| (p.profile, p.required)))
+        {
             return mismatch("profiles differ from the plan");
         }
+        let limit = target.limits.output_bytes;
+        let control_limit = instrument::control_limits(&target.limits).output_bytes;
         for (planned, run) in plan.profiles.iter().zip(&self.profiles) {
             if run.profile != planned.profile
                 || run.controls.is_some() != run.build.is_some()
@@ -785,22 +849,41 @@ impl Evidence {
             {
                 return mismatch("a profile run differs from its plan");
             }
+            if run.build.as_ref().is_some_and(|build| {
+                !consistent_build(build, limit)
+                    || (build.program_sha256.is_none() && !run.cases.is_empty())
+            }) || (run.build.is_none() && !run.cases.is_empty())
+            {
+                return mismatch("a target build is inconsistent");
+            }
             if let Some(controls) = &run.controls {
-                if controls.status != controls.conclusion()
+                if !consistent_build(&controls.build, control_limit)
+                    || !controls.match_profile(run.profile)
+                    || controls.status != controls.conclusion()
                     || controls.source != instrument::control_path(run.profile)
                 {
                     return mismatch("control status is not supported by its runs");
                 }
-                let words = |run: &instrument::ControlRun| {
-                    crate::config::identifier(&run.mode)
+                let valid_control = |run: &instrument::ControlRun| {
+                    consistent_capture(
+                        &run.streams,
+                        run.termination,
+                        run.exit_code,
+                        run.signal,
+                        control_limit,
+                    ) && run
+                        .streams
+                        .sanitizer_log
+                        .as_ref()
+                        .is_some_and(|log| !run.verified || !log.truncated)
                         && run
                             .expected
                             .iter()
                             .chain(&run.observed)
                             .all(|kind| diagnostics::known_kind(kind))
                 };
-                if !controls.runs.iter().all(words) {
-                    return mismatch("a control run holds a word outside the vocabulary");
+                if !controls.runs.iter().all(valid_control) {
+                    return mismatch("a control run is inconsistent");
                 }
             }
             // Cases run in order and stop early only when the run is cut short.
@@ -814,7 +897,15 @@ impl Evidence {
                 return mismatch("executed cases differ from the definition");
             }
             for case in &run.cases {
-                if !case.consistent() {
+                if !consistent_process(&case.process, &case.streams, limit)
+                    || case.streams.sanitizer_log.as_ref().is_some_and(|log| {
+                        (log.truncated
+                            && case.process.termination == Termination::Exited
+                            && case.status != CaseStatus::SanitizerLogIncomplete)
+                            || (!log.truncated && case.reason == Some(Reason::ReportTooLarge))
+                    })
+                    || !case.consistent()
+                {
                     return mismatch("a case status is not supported by its process and findings");
                 }
                 if case.findings.len() > diagnostics::FINDINGS {

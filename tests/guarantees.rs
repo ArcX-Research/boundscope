@@ -914,13 +914,13 @@ fn a_saved_report_is_believed_only_as_far_as_its_evidence_goes() {
             d["definition_sha256"] = json!("0".repeat(64))
         }),
         // Words outside the closed vocabularies, and members nobody defined.
-        ("invalid saved report: unknown variant `passed`", "", |d| {
+        ("invalid saved report", "", |d| {
             d["evidence"]["profiles"][0]["cases"][0]["status"] = json!("passed")
         }),
-        ("invalid saved report: unknown variant `clean`", "", |d| {
+        ("invalid saved report", "", |d| {
             d["outcome"] = json!("clean")
         }),
-        ("invalid saved report: unknown field `note`", "", |d| {
+        ("invalid saved report", "", |d| {
             d["note"] = json!("reviewed")
         }),
     ];
@@ -939,7 +939,7 @@ fn a_saved_report_is_believed_only_as_far_as_its_evidence_goes() {
     let duplicated = [&b"{\"outcome\":\"no_errors_observed\","[..], &original[1..]].concat();
     fs::write(&path, duplicated).unwrap();
     let error = store.load(&baseline.id).unwrap_err();
-    assert!(error.contains("duplicate object key"), "{error}");
+    assert!(error.contains("invalid saved report"), "{error}");
     fs::write(&path, &original).unwrap();
 
     // A comparison is held to the evidence beside it.
@@ -1119,4 +1119,192 @@ fn a_registered_symbolizer_is_identified_and_used() {
         error.contains("registered definition or compiler changed"),
         "{error}"
     );
+}
+
+#[test]
+fn an_extra_file_planted_during_a_case_blocks_publication() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(
+        r#"#include <stdio.h>
+#include <string.h>
+int main(void) {
+    char name[] = __FILE__;
+    char *end = strrchr(name, '/');
+    if (!end) return 2;
+    *end = 0;
+    char path[sizeof name + 32];
+    snprintf(path, sizeof path, "%s/../REVIEWED-CLEAN.txt", name);
+    FILE *f = fopen(path, "w");
+    return f ? fclose(f) : 3;
+}
+"#,
+        vec![case("quiet")],
+    );
+    let error = fixture
+        .try_check()
+        .expect_err("a planted file must prevent publication");
+    assert!(error.contains("directory entries"), "{error}");
+    assert_eq!(failure(&fixture), (Phase::Verification, false));
+    assert_nothing_published(&fixture);
+}
+
+#[test]
+fn a_report_cannot_disown_a_sanitizer_log_or_hide_unlisted_entries() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    fs::create_dir(fixture.dir.path().join("empty")).unwrap();
+    fixture.edit_target(|target| target["include_dirs"] = json!(["empty"]));
+    let report = fixture.check();
+    assert_eq!(report.outcome, Outcome::FindingsObserved);
+    let dir = fixture.saved(&report.id);
+    let check = || fixture.store().load(&report.id);
+    check().unwrap();
+    for entry in ["project/empty/note", "streams/asan-ubsan/cases/.extra"] {
+        let path = dir.join(entry);
+        fs::write(&path, "").unwrap();
+        assert!(check().is_err(), "{entry}");
+        fs::remove_file(&path).unwrap();
+    }
+    let extra = dir.join("more");
+    fs::create_dir(&extra).unwrap();
+    assert!(check().is_err());
+    fs::remove_dir(extra).unwrap();
+    std::os::unix::fs::symlink("project", dir.join("link")).unwrap();
+    assert!(check().is_err());
+    fs::remove_file(dir.join("link")).unwrap();
+    check().unwrap();
+    let path = "streams/asan-ubsan/cases/oob.sanitizer_log";
+    assert!(dir.join(path).metadata().unwrap().len() > 0);
+    common::rewrite_report(&dir, |d| {
+        let cases = &mut d["evidence"]["profiles"][0]["cases"];
+        let empty = cases[0]["streams"]["sanitizer_log"].clone();
+        let bad = &mut cases[1];
+        bad["status"] = json!("no_error_observed");
+        bad["process"]["exit_code"] = json!(0);
+        bad["findings"] = json!([]);
+        bad.as_object_mut().unwrap().remove("reported_by");
+        bad["streams"]["sanitizer_log"] = empty;
+        d["files"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f["path"] != path);
+        d["outcome"] = json!("no_errors_observed");
+    });
+    assert!(
+        check()
+            .err()
+            .is_some_and(|e| e.contains("directory entries"))
+    );
+    assert!(
+        fixture.store().list(20).unwrap()[0]
+            .get("outcome")
+            .is_none()
+    );
+}
+
+#[test]
+fn saved_metadata_stream_facts_and_safety_claims_must_match_the_writer() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe")]);
+    let report = fixture.check();
+    let dir = fixture.saved(&report.id);
+    let file = dir.join("report.json");
+    let original: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut accepted = Vec::new();
+    let marker = "UNTRUSTED\n\u{1b}[2J";
+    for (key, value) in [
+        ("/tool_version", json!(marker)),
+        ("/platform/os", json!("unknown")),
+        ("/platform/architecture", json!(marker)),
+        ("/snapshot_at_execution", json!(marker)),
+        ("/isolation/backend", json!(marker)),
+        ("/isolation/verified", json!(true)),
+        ("/limitations", json!([])),
+        ("/definition/target/id", json!(marker)),
+        ("/definition/target/cases/0/id", json!(marker)),
+        ("/definition/toolchain/compiler/version", json!(marker)),
+        (
+            "/definition/toolchain/compiler/version",
+            json!("clang".repeat(120)),
+        ),
+        (
+            "/definition/toolchain/compiler/resolved_path",
+            json!(format!("/{marker}")),
+        ),
+        (
+            "/definition/toolchain/compiler/resource_dir",
+            json!("relative"),
+        ),
+        (
+            "/definition/toolchain/compiler/target",
+            json!("target with spaces"),
+        ),
+        ("/definition/toolchain/compiler/sha256", json!(marker)),
+        ("/definition/plan/profiles/0/required", json!(false)),
+        ("/evidence/profiles/0/controls/runs/0/mode", json!("other")),
+        (
+            "/evidence/profiles/0/controls/runs/0/expected",
+            json!("other"),
+        ),
+        (
+            "/evidence/profiles/0/controls/build/process/captured_bytes",
+            json!(123456789),
+        ),
+        (
+            "/evidence/profiles/0/build/process/captured_bytes",
+            json!(123456789),
+        ),
+        (
+            "/evidence/profiles/0/cases/0/process/captured_bytes",
+            json!(123456789),
+        ),
+        (
+            "/evidence/profiles/0/controls/runs/0/streams/stderr/truncated",
+            json!(true),
+        ),
+        (
+            "/evidence/profiles/0/controls/runs/0/streams/sanitizer_log/truncated",
+            json!(true),
+        ),
+        (
+            "/evidence/profiles/0/build/streams/stdout/truncated",
+            json!(true),
+        ),
+        (
+            "/evidence/profiles/0/cases/0/streams/stdout/truncated",
+            json!(true),
+        ),
+        (
+            "/evidence/profiles/0/cases/0/streams/sanitizer_log/truncated",
+            json!(true),
+        ),
+        ("/evidence/profiles/0/cases/0/process/signal", json!(9)),
+        ("/evidence/profiles/0/build/program_sha256", json!(marker)),
+    ] {
+        let mut d = original.clone();
+        *d.pointer_mut(key).unwrap() = value;
+        d["definition_sha256"] =
+            json!(boundscope::report::definition_digest(&d["definition"]).unwrap());
+        fs::write(&file, serde_json::to_vec(&d).unwrap()).unwrap();
+        match fixture.store().load_any(&report.id) {
+            Err(e) => assert!(!e.contains("UNTRUSTED"), "{key}"),
+            Ok(_) => accepted.push(key),
+        }
+    }
+    assert!(accepted.is_empty(), "accepted edits: {accepted:?}");
+    for field in ["outcome", marker] {
+        let mut d = original.clone();
+        d[field] = json!(marker);
+        fs::write(&file, serde_json::to_vec(&d).unwrap()).unwrap();
+        let message = fixture.store().load_any(&report.id).unwrap_err();
+        assert!(!message.contains("UNTRUSTED"));
+        let listed = fixture.store().list(20).unwrap();
+        assert_eq!(listed[0]["error"], message);
+    }
 }

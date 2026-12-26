@@ -222,7 +222,14 @@ fn captured_output_lives_in_stream_files_and_reads_back_in_bounded_pages() {
         b"planted",
     )
     .unwrap();
-    assert_eq!(stderr(&fixture, &report, "safe"), "");
+    let planted = stream_of(
+        &report,
+        StreamSource::Case("safe".into()),
+        StreamName::Stderr,
+    );
+    let error = store.read_stream(&report.id, &planted, 0, 16).unwrap_err();
+    assert!(error.contains("directory entries"), "{error}");
+    fs::remove_file(saved.join("streams/asan-ubsan/cases/safe.stderr")).unwrap();
     // A record edited to describe other content is refused.
     common::rewrite_report(&saved, |document| {
         let record = &mut document["evidence"]["profiles"][0]["cases"][0]["streams"]["stdout"];

@@ -251,6 +251,60 @@ class Interfaces(unittest.TestCase):
         listed = json.loads(self.cli("list-reports").stdout)["reports"]
         self.assertEqual([entry["outcome"] for entry in listed], ["findings_observed"])
 
+    def test_corrupt_store_text_never_reaches_cli_or_mcp(self):
+        result = self.cli("check", "fixture")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report_id = json.loads(result.stdout)["id"]
+        session = self.session()
+        session.initialize()
+        marker = "UNTRUSTED\x1b[2J\n"
+        report = self.store / report_id / "report.json"
+        trace = self.store / "traces" / f"{report_id}.jsonl"
+        original_report = report.read_text()
+        original_trace = trace.read_text().splitlines()
+        for edit_key in [False, True]:
+            document = json.loads(original_report)
+            document[marker if edit_key else "outcome"] = marker
+            report.write_text(json.dumps(document))
+            event = json.loads(original_trace[1])
+            event["detail"][marker if edit_key else "phase"] = marker
+            trace.write_text("\n".join([original_trace[0], json.dumps(event)]) + "\n")
+            for command in ["report", "trace"]:
+                read = self.cli(command, report_id)
+                self.assertEqual(read.returncode, 2)
+                self.assertNotIn("UNTRUSTED", read.stderr + read.stdout)
+                listing = self.cli(f"list-{command}s")
+                self.assertEqual(listing.returncode, 0)
+                self.assertIn("error", json.loads(listing.stdout)[command + "s"][0])
+                self.assertNotIn("UNTRUSTED", listing.stderr + listing.stdout)
+                for call in ["list_" + command + "s", "get_" + command]:
+                    listing = call.startswith("list_")
+                    args = {} if listing else {command + "_id": report_id}
+                    session.send("tools/call", {"name": call, "arguments": args}, 2)
+                    reply = session.receive(2)["result"]
+                    self.assertEqual(reply["isError"], not listing)
+                    self.assertNotIn("UNTRUSTED", json.dumps(reply))
+
+    def test_mcp_returns_only_summary_for_legacy_reports(self):
+        import shutil
+
+        shutil.copytree(REPO / "tests/fixtures/store-v1", self.store)
+        self.store.chmod(0o700)
+        session = self.session()
+        session.initialize()
+        report_id = "7db2bd171aaf8ec68493eb21eb989bfc"
+        session.send("tools/call", {"name": "get_report", "arguments": {"report_id": report_id}}, 2)
+        reply = session.receive(2)["result"]
+        self.assertFalse(reply["isError"])
+        summary = reply["structuredContent"]
+        self.assertEqual(summary["finding_count"], 1)
+        self.assertNotIn("process", summary["cases"][0])
+        self.assertNotIn("case finished", json.dumps(reply))
+        self.assertNotIn("AddressSanitizer", json.dumps(reply))
+        original = self.cli("report", report_id)
+        self.assertEqual(original.returncode, 0)
+        self.assertIn("AddressSanitizer", original.stdout)
+
     def test_malformed_protocol_and_initialization(self):
         session = self.session()
         session.raw("{\n")

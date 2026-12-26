@@ -1,14 +1,14 @@
 //! Frozen reader for `boundscope.report.v1`, the format written by 0.1.
 //!
-//! Saved evidence must stay readable and verifiable, so these types and checks
-//! are a copy of what 0.1 wrote and enforced. Do not evolve them with the
-//! current format: a v1 report is never written, converted or used as a retest
-//! baseline. Only its presentation ([`Report::summary`]) may gain fields.
+//! Preserve the types and digest inputs that 0.1 used. Check the closed
+//! vocabulary and relationships the writer guaranteed before summarizing.
+//! A v1 report is never written, converted or used as a retest baseline.
 use crate::{
     Result,
     config::{identifier, relative_path},
     digest,
     files::Directory,
+    report::{valid_origin, valid_report_id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -216,7 +216,132 @@ pub struct Report {
     pub limitations: Vec<String>,
 }
 
+fn intervention(value: &str) -> bool {
+    matches!(
+        value,
+        "cancelled"
+            | "timed_out"
+            | "output_limit"
+            | "descendants_terminated"
+            | "output_incomplete"
+            | "supervisor_error"
+    )
+}
+
+impl ProcessResult {
+    fn succeeded(&self) -> bool {
+        self.termination == "exited"
+            && self.exit_code == Some(0)
+            && self.signal.is_none()
+            && !self.output_truncated
+    }
+}
+
+impl CaseResult {
+    fn consistent(&self) -> bool {
+        let status = if self.process.termination != "exited" {
+            return intervention(&self.process.termination)
+                && self.status == self.process.termination;
+        } else if !self.findings.is_empty() {
+            "sanitizer_error"
+        } else if self.process.succeeded()
+            && !self.process.stderr.contains("Sanitizer:")
+            && !self.process.stderr.contains(": runtime error:")
+        {
+            "no_error_observed"
+        } else {
+            "execution_failed"
+        };
+        self.status == status
+    }
+}
+
+impl CaseComparison {
+    fn consistent(&self, planned: &Case, current: Option<&CaseResult>) -> bool {
+        let after = current.map_or("not_executed", |case| case.status.as_str());
+        let before = self.earlier.as_str();
+        if self.case_id != planned.id
+            || self.current != after
+            || !(intervention(before)
+                || matches!(
+                    before,
+                    "not_executed" | "execution_failed" | "no_error_observed" | "sanitizer_error"
+                ))
+        {
+            return false;
+        }
+        self.observation
+            == match (before, after) {
+                ("sanitizer_error", "no_error_observed") => {
+                    "earlier diagnostic not observed in this retest"
+                }
+                ("no_error_observed", "no_error_observed") => {
+                    "no diagnostic observed in either execution"
+                }
+                ("no_error_observed", "sanitizer_error") => "new sanitizer diagnostic observed",
+                ("sanitizer_error", "sanitizer_error") => {
+                    "sanitizer diagnostics remain; compare the saved logs"
+                }
+                _ => "incomplete evidence; no clean comparison established",
+            }
+    }
+}
+
 impl Report {
+    fn consistent(&self) -> bool {
+        if !valid_origin(&self.tool_version, &self.os, &self.architecture)
+            || (self.build.termination != "exited" && !intervention(&self.build.termination))
+            || (!self.build.succeeded() && !self.cases.is_empty())
+            || self.cases.len() > self.target.cases.len()
+            || !self
+                .cases
+                .iter()
+                .zip(&self.target.cases)
+                .all(|(case, planned)| case.id == planned.id && case.consistent())
+        {
+            return false;
+        }
+        if self.comparison.as_ref().is_some_and(|comparison| {
+            !valid_report_id(&comparison.baseline_report_id)
+                || comparison.baseline_report_id == self.id
+                || comparison.cases.len() != self.target.cases.len()
+                || !comparison
+                    .cases
+                    .iter()
+                    .zip(&self.target.cases)
+                    .enumerate()
+                    .all(|(i, (compared, planned))| compared.consistent(planned, self.cases.get(i)))
+        }) {
+            return false;
+        }
+        // The cancellation flag could have been raised after the last process.
+        let cancelled = self.execution == "cancelled";
+        let complete = self.build.succeeded()
+            && self.cases.len() == self.target.cases.len()
+            && self
+                .cases
+                .iter()
+                .all(|c| matches!(c.status.as_str(), "no_error_observed" | "sanitizer_error"));
+        let execution = if cancelled
+            || self.build.termination == "cancelled"
+            || self.cases.iter().any(|case| case.status == "cancelled")
+        {
+            "cancelled"
+        } else if complete {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        let outcome = if self.cases.iter().any(|case| !case.findings.is_empty()) {
+            "findings_observed"
+        } else if execution == "complete" {
+            "no_errors_observed"
+        } else {
+            "incomplete"
+        };
+        self.execution == execution && self.outcome == outcome
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "schema": self.schema,
@@ -225,7 +350,7 @@ impl Report {
             "outcome": self.outcome, "execution": self.execution,
             "cases_planned": self.target.cases.len(), "cases_executed": self.cases.len(),
             "finding_count": self.cases.iter().map(|c| c.findings.len()).sum::<usize>(),
-            "cases": self.cases.iter().map(|c| serde_json::json!({"id": c.id, "status": c.status, "findings": c.findings})).collect::<Vec<_>>(),
+            "cases": self.cases.iter().map(|c| serde_json::json!({"id": c.id, "status": c.status, "finding_count": c.findings.len()})).collect::<Vec<_>>(),
             "build_termination": self.build.termination, "build_exit_code": self.build.exit_code,
             "comparison": self.comparison,
             "interpretation": "No errors observed applies only to these inputs and this instrumented build; it is not proof of memory safety."
@@ -235,15 +360,17 @@ impl Report {
 
 /// Parse and verify a saved v1 report against the evidence beside it.
 pub(crate) fn load(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
-    let report: Report =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid saved report: {e}"))?;
+    let report: Report = serde_json::from_slice(bytes).map_err(|_| "invalid saved report")?;
     if report.id != id || report.schema != SCHEMA {
         return Err("saved report identity/schema mismatch".into());
     }
     if report.trace_id.as_ref().is_some_and(|trace| trace != id) {
         return Err("saved report trace identity mismatch".into());
     }
-    report.target.validate()?;
+    report
+        .target
+        .validate()
+        .map_err(|_| "invalid saved v1 target")?;
     let definition = serde_json::to_vec(&(
         &report.target,
         &report.compiler,
@@ -253,6 +380,9 @@ pub(crate) fn load(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
     .map_err(|e| e.to_string())?;
     if digest(&definition) != report.configuration_sha256 {
         return Err("saved target definition fingerprint mismatch".into());
+    }
+    if !report.consistent() {
+        return Err("saved v1 report is inconsistent".into());
     }
     let expected = report
         .target
@@ -275,12 +405,11 @@ pub(crate) fn load(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
         if file.path != expected_path {
             return Err("saved snapshot file order/path mismatch".into());
         }
-        let data = dir.read(&file.path, FILE_BYTES)?;
+        let data = dir
+            .read(&file.path, FILE_BYTES)
+            .map_err(|_| "cannot read saved v1 evidence")?;
         if data.len() != file.bytes || digest(&data) != file.sha256 {
-            return Err(format!(
-                "saved evidence fingerprint mismatch: {}",
-                file.path.display()
-            ));
+            return Err("saved evidence fingerprint mismatch".into());
         }
     }
     for case in &report.target.cases {

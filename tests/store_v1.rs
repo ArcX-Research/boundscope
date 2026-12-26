@@ -196,3 +196,55 @@ fn v1_and_v2_reports_list_together() {
     assert_eq!(trace::list(&store, 20).unwrap().len(), 4);
     assert!(matches!(store.load_any(&report.id).unwrap(), Saved::V2(_)));
 }
+
+#[test]
+fn a_legacy_summary_keeps_counts_without_inline_program_text() {
+    let (_dir, root) = golden();
+    let store = Store::open(&root).unwrap();
+    common::rewrite_report(&root.join(CHECK), |report| {
+        let marker = json!("UNTRUSTED\n\u{1b}[2J");
+        report["cases"][0]["process"]["stdout"] = marker.clone();
+        report["cases"][1]["process"]["stderr"] = marker.clone();
+        report["cases"][1]["findings"][0]["summary"] = marker.clone();
+        report["cases"][1]["findings"][0]["kind"] = marker.clone();
+        report["limitations"][0] = marker;
+    });
+    let summary = store.load_any(CHECK).unwrap().summary();
+    assert_eq!(summary["cases"][1]["finding_count"], 1);
+    assert!(!summary.to_string().contains("UNTRUSTED"));
+}
+
+#[test]
+fn legacy_outcomes_and_comparisons_cannot_contradict_the_cases() {
+    let (_dir, root) = golden();
+    let store = Store::open(&root).unwrap();
+    let mut accepted = Vec::new();
+    for (id, key, value) in [
+        (CHECK, "/outcome", "no_errors_observed"),
+        (CHECK, "/execution", "UNTRUSTED"),
+        (CHECK, "/cases/1/status", "no_error_observed"),
+        (CHECK, "/cases/1/status", "UNTRUSTED"),
+        (CHECK, "/cases/1/id", "UNTRUSTED"),
+        (CHECK, "/build/termination", "UNTRUSTED"),
+        (CHECK, "/cases/0/process/termination", "UNTRUSTED"),
+        (RETEST, "/comparison/cases/1/observation", "UNTRUSTED"),
+        (RETEST, "/comparison/cases/1/earlier", "UNTRUSTED"),
+        (RETEST, "/comparison/cases/1/current", "UNTRUSTED"),
+        (RETEST, "/comparison/cases/1/case_id", "UNTRUSTED"),
+        (RETEST, "/comparison/baseline_report_id", "UNTRUSTED"),
+        (RETEST, "/outcome", "findings_observed"),
+        (RETEST, "/execution", "cancelled"),
+    ] {
+        let path = root.join(id).join("report.json");
+        let original = fs::read(&path).unwrap();
+        common::rewrite_report(&root.join(id), |report| {
+            *report.pointer_mut(key).unwrap() = json!(value);
+        });
+        match store.load_any(id) {
+            Ok(_) => accepted.push(key),
+            Err(e) => assert!(!e.contains("UNTRUSTED")),
+        }
+        fs::write(&path, original).unwrap();
+    }
+    assert!(accepted.is_empty(), "accepted edits: {accepted:?}");
+}
