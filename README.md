@@ -190,15 +190,19 @@ reported and its correct run must stay quiet. If not, the profile is
 A finding has a `sanitizer`, a `kind` from a fixed list (anything else is
 `unrecognized`), a candidate `cwe`, a `location`, a `stack`, and a
 `fingerprint`. The fingerprint is made of the sanitizer, the kind and the
-first three functions of your project on the stack. It stays the same when
-lines move, so a retest can tell one defect from another:
+first three project frames on the stack, using their function names and a
+placeholder for each missing name. Line numbers do not enter the fingerprint.
+Boundscope disables ordinary inlining to make those frames more stable.
+Two faults of the same kind on the same call path can share a fingerprint.
+The summary groups matching fingerprints by location within each profile.
+Check each location before deciding whether a defect persists.
 
 | Retest `observation` | Meaning |
 | --- | --- |
 | `earlier_diagnostic_not_observed` | The case reported before and finished without a report now. |
 | `same_diagnostic_persists` | Exactly the earlier fingerprints were reported again. |
-| `different_diagnostic_observed` | None of the earlier fingerprints was reported; another one was. |
-| `diagnostic_persists_and_set_changed` | An earlier fingerprint was reported again, and the set changed. |
+| `different_diagnostic_observed` | The two nonempty fingerprint sets have no members in common. |
+| `diagnostic_persists_and_set_changed` | At least one fingerprint recurred and the set changed. |
 | `new_diagnostic_observed` | The case was quiet before and reports now. |
 | `no_diagnostic_in_either_execution` | Quiet in both runs. |
 | `incomplete_evidence` | Nothing is compared. In one of the two runs the case did not finish, the profile's controls were not verified, or a finding had no stack frame in your project. |

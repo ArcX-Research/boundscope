@@ -327,6 +327,7 @@ fn compile_arguments(profile: Profile, target: &Target) -> Vec<String> {
         "-g".into(),
         // DWARF 4 keeps every supported symbolizer able to read the build.
         "-gdwarf-4".into(),
+        "-fno-inline".into(),
         "-fno-omit-frame-pointer".into(),
         "-fno-optimize-sibling-calls".into(),
         format!("-fsanitize={sanitize}"),
@@ -1258,6 +1259,7 @@ mod tests {
             "-O1",
             "-g",
             "-gdwarf-4",
+            "-fno-inline",
             "-fno-omit-frame-pointer",
             "-fno-optimize-sibling-calls",
             "-fsanitize=address,undefined",

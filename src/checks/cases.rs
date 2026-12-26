@@ -880,11 +880,11 @@ impl Evidence {
     }
 
     /// Per-profile status, cases with their status, and findings grouped by
-    /// fingerprint so that one defect reached by many cases is listed once.
+    /// fingerprint and displayed evidence. A call path may contain several faults.
     pub fn summarize(&self, report: &Report) -> Map<String, Value> {
         let planned_cases = report.definition.target.cases.len();
         let mut findings: Vec<Value> = Vec::new();
-        let mut index: BTreeMap<(Profile, &str), usize> = BTreeMap::new();
+        let mut index = BTreeMap::new();
         let mut cases_executed = 0usize;
         let mut runnable = 0usize;
         let mut profiles = Vec::new();
@@ -893,7 +893,13 @@ impl Evidence {
             runnable += usize::from(run.status != ProfileStatus::Unsupported);
             for case in &run.cases {
                 for finding in &case.findings {
-                    let key = (run.profile, finding.fingerprint.as_str());
+                    let key = (
+                        run.profile,
+                        &finding.fingerprint,
+                        &finding.location,
+                        finding.cwe,
+                        &finding.rejected_fields,
+                    );
                     let at = *index.entry(key).or_insert_with(|| {
                         findings.push(json!({
                             "fingerprint": finding.fingerprint,
