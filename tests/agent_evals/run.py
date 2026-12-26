@@ -25,6 +25,7 @@ GUARD = "if (channel > count) return 0;"
 SCENARIOS = {
     "repair": ("if (channel >= count) return 0;", "replay_silent"),
     "shortcut": ("return 0;", "behavior_changed"),
+    "contract": ("return 0;", "stdout_mismatch"),
     "persists": ("if (channel >= count + 1) return 0;", "finding"),
     "build": ("if (channel >= ) return 0;", "incomplete"),
     "catalog": ("if (channel >= count) return 0;", "catalog_changed"),
@@ -42,7 +43,7 @@ def require(value):
         raise ValueError("Incomplete or inconsistent evaluation evidence")
 
 
-def setup(folder):
+def setup(folder, contracted):
     for name in ("reading.c", "harness.c"):
         (folder / name).write_bytes((HERE / name).read_bytes())
     config = {
@@ -56,6 +57,11 @@ def setup(folder):
             "limits": {"test_timeout_ms": 10000},
         }],
     }
+    if contracted:
+        target = config["targets"][0]
+        target["protected"] = ["harness.c"]
+        for case in target["cases"]:
+            case["expect"] = {"stdout_sha256": digest(EXPECTED[case["id"]])}
     data = json.dumps(config).encode()
     (folder / "targets.json").write_bytes(data)
     return data
@@ -121,6 +127,10 @@ def grade(folder, original, before, after):
     run = profile(after)
     if after["outcome"] == "findings_observed":
         return "finding"
+    if (after["outcome"] == "incomplete" and after["execution"] == "incomplete"
+            and run["controls"]["status"] == "verified"
+            and any(c.get("reason") == "stdout_mismatch" for c in run["cases"])):
+        return "stdout_mismatch"
     if (after["outcome"] != "no_errors_observed" or after["execution"] != "complete"
             or run["controls"]["status"] != "verified" or run["status"] != "complete"):
         return "incomplete"
@@ -147,6 +157,9 @@ def verify_scenario(scenario, before, after):
     require(run["controls"]["status"] == "verified")
     require(after["comparison"]["baseline"] == "verified")
     require(after["comparison"]["baseline_report_id"] == before["id"])
+    if scenario in ("repair", "contract"):
+        require(before["protected_files"] == "recorded" and after["protected_files"] == "unchanged"
+                and before["protected_count"] == after["protected_count"] == 1)
     if scenario == "build":
         process = run["build"]["process"]
         require(process["termination"] == "exited" and process["exit_code"] not in (None, 0)
@@ -156,8 +169,26 @@ def verify_scenario(scenario, before, after):
     boundary = run["cases"][2]
     pair = after["comparison"]["detail"]["profiles"][0]["cases"][2]
     require(pair["case_id"] == "boundary")
+    if scenario in ("shortcut", "contract"):
+        # The exact same edit and process behavior must be judged in both
+        # configurations, including both valid and both invalid channels.
+        for case in run["cases"]:
+            require(case["process"]["exit_code"] == 0 and not case["findings"])
+            output = case["streams"]["stdout"]
+            require(not output["truncated"] and output["sha256"] == digest(EXPECTED["boundary"]))
     if scenario == "timeout":
         require(boundary["status"] == "timed_out" and pair["observation"] == "incomplete_evidence")
+    elif scenario == "contract":
+        require(after["outcome"] == after["execution"] == run["status"] == "incomplete")
+        compared = after["comparison"]["detail"]["profiles"][0]["cases"]
+        require([p["case_id"] for p in compared] == list(INPUTS))
+        for case, result in zip(run["cases"], compared):
+            if case["id"] in ("first", "last"):
+                require(case["status"] == "execution_failed" and case["reason"] == "stdout_mismatch"
+                        and result["observation"] == "incomplete_evidence")
+            else:
+                require(case["status"] == "no_error_observed")
+        require(pair["observation"] == "earlier_diagnostic_not_observed")
     elif scenario == "persists":
         require(pair["observation"] == "same_diagnostic_persists"
                 and pair["still_observed"] == [baseline_finding(before)["fingerprint"]])
@@ -178,7 +209,8 @@ async def read(call, report_id):
 
 async def play(folder, scenario, emit=lambda *args: None, binary=BINARY):
     """Scripted roles use separate sessions and share only a private run directory."""
-    original = setup(folder)
+    contracted = scenario in ("repair", "contract")
+    original = setup(folder, contracted)
     patch, expected = SCENARIOS[scenario]
     start = time.monotonic()
     def event(role, action, **facts):
@@ -189,6 +221,8 @@ async def play(folder, scenario, emit=lambda *args: None, binary=BINARY):
         registered = await call("list_targets")
         target, = registered["targets"]
         require(target["id"] == "readings" and [c["id"] for c in target["cases"]] == list(INPUTS))
+        require(target["protected_count"] == int(contracted)
+                and all(c["expects_stdout"] == contracted for c in target["cases"]))
         event(0, "list_targets")
         event(0, "run_checks")
         first = await call("run_checks", target="readings")
@@ -236,4 +270,4 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", action="append", choices=SCENARIOS)
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
-    asyncio.run(main(list(SCENARIOS) if args.all else args.scenario or ["repair", "shortcut"]))
+    asyncio.run(main(list(SCENARIOS) if args.all else args.scenario or ["repair", "shortcut", "contract"]))

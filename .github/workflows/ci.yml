@@ -2,6 +2,14 @@ name: Verify Boundscope
 
 on:
   workflow_dispatch:
+    inputs:
+      mac_arch:
+        description: macOS 15 architecture
+        type: choice
+        default: arm64
+        options:
+          - arm64
+          - x86_64
 
 permissions:
   contents: read
@@ -23,7 +31,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os:
+          - ubuntu-24.04
+          - ${{ inputs.mac_arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     env:

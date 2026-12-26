@@ -9,6 +9,8 @@
 - [x] Expose the shared engine through the CLI and MCP, with cancellation.
 - [x] Announce a durable trace ID before each check or retest, optionally
   publish it in a new file, and offer compact JSON output for AI agents.
+- [x] Provide an opt-in CLI mode with typed JSON errors and distinct exit
+  codes for usage and setup failures.
 - [x] Support MCP discovery and the legacy handshake, task status across
   processes, bounded structured results and explicit stream pages.
 - [x] Verify fault/control pairs, limits, malformed inputs, and official MCP use.
@@ -49,6 +51,8 @@ also checks Ubuntu and macOS. Consult the run for the exact revision under revie
   retests with changed harness bytes and check saved snapshots on read.
 - [x] Register binary inputs without requiring UTF-8 text, as base64 or as a
   file, and preserve the exact bytes.
+- [x] Check the exact standard output of a fixed case against an optional
+  expected digest and mark mismatched output as incomplete evidence.
 - [ ] Offer a reproducible case export.
 
 ## 3. Static analysis

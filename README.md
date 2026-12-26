@@ -190,6 +190,38 @@ was saved. Check its state before asking for a report.
 `--compact` writes JSON results on one line. Raw stream output keeps its
 usual byte and terminal handling.
 
+### Use the CLI with an AI agent
+
+Add `--agent` to get one compact JSON document on standard output, including
+when a command fails. Keep reading standard error for trace announcements.
+
+```sh
+target/debug/boundscope --agent --config build/readme-demo/targets.json \
+  --store build/readme-demo/reports check buffer-demo
+target/debug/boundscope --agent check
+```
+
+The first command exits **1** on the original example and **0** after the
+edit above. The second deliberately omits the target. It exits **64** with
+`error.code` set to `invalid_arguments`. Errors also carry `message`,
+`retryable` and, when available, `trace_id`.
+
+| Exit | Meaning with `--agent` |
+| --- | --- |
+| 0 | The command succeeded. Only `check` and `retest` describe a quiet execution here. |
+| 1 | A finding was observed. Read `execution` to see if the run finished. |
+| 2 | Incomplete check without findings, unsuccessful probe, incomplete export, failed output write or other operation failure. |
+| 64 | Invalid arguments, unknown target or a request for a raw stream. |
+| 78 | Invalid configuration, unavailable store, failed compiler identification during execution or a trace ID file that could not be published. |
+
+In this mode, `list-targets` omits paths, input bytes and arguments.
+`report` returns a summary for both report versions. Unreadable list entries
+use `unreadable_report` or `unreadable_trace`. For raw output use `stream`
+without `--agent`, or request a [stream page over MCP](#use-with-an-ai-agent).
+Exports keep the SARIF format. Check for an `error` object before saving
+an export as SARIF. If the output pipe closes, use the trace ID to see
+whether a report was saved.
+
 ## Read the evidence
 
 The full report holds the definition that was executed, the identity of the
@@ -351,15 +383,18 @@ authenticate its exact bytes.
 
 ## Read a result
 
-For `check` and `retest`, exit code **0** means `no_errors_observed`, **1** means `findings_observed`, and
-**2** means an error or an `incomplete` check. Always read `execution`
-(`complete`, `incomplete` or `cancelled`) as well as `outcome`.
+For `check` and `retest`, exit **0** means `no_errors_observed` and **1**
+means `findings_observed`. A finding keeps exit **1** even if a later case
+times out or the run is cancelled. Always read `execution` (`complete`,
+`incomplete` or `cancelled`) alongside `outcome`. Exit **2** covers incomplete
+checks without findings and command errors. [Agent mode](#use-the-cli-with-an-ai-agent)
+distinguishes usage and setup errors with two additional codes.
 
 | `outcome` | Meaning |
 | --- | --- |
 | `findings_observed` | A sanitizer reported at least one error. |
 | `no_errors_observed` | Every required profile ran with verified controls, and every case finished without a report. |
-| `incomplete` | Anything else: a failed build, an unfinished case, a failed control, an unsupported required profile, or a cancelled run. Never a pass. |
+| `incomplete` | No finding was recorded and the check could not finish with verified evidence. This includes a failed build or control, an unfinished case, an unsupported required profile or cancellation. Never a pass. |
 
 Before a profile's cases run, Boundscope builds a small program of its own with
 the same flags and runs it in the same environment. Its known faults must be
@@ -368,9 +403,9 @@ reported and its correct run must stay quiet. If not, the profile is
 
 | Case `status` | Meaning |
 | --- | --- |
-| `no_error_observed` | Exit code 0, no sanitizer report, and no sanitizer report in what the case printed. |
+| `no_error_observed` | Exit code 0, no sanitizer report in the channel or printed output, and any declared standard output digest matched. |
 | `sanitizer_error` | A sanitizer reported. `reported_by` is `process`, `descendant` (a process the case started; the case itself may have exited 0) or `process_and_descendant`. |
-| `execution_failed` | The case ended by itself without a usable observation. `reason`: `nonzero_exit`, `signal`, `sanitizer_exit_without_report` (exit code 97 and no report), `unparsed_report`, `report_outside_channel` (the case printed the header of a sanitizer report; see [Important limits](#important-limits)). |
+| `execution_failed` | The `reason` is `nonzero_exit`, `signal`, `sanitizer_exit_without_report` (exit code 97 and no report), `unparsed_report`, [`stdout_mismatch`](#check-expected-output), or `report_outside_channel` (the case printed the header of a sanitizer report, as described in [Important limits](#important-limits)). |
 | `sanitizer_log_incomplete` | The sanitizer reports could not be read within their limits. `reason`: `too_many_reports` (more than 16), `report_too_large`, `report_unreadable`, `unexpected_log_entry`. |
 | `timed_out`, `output_limit`, `descendants_terminated`, `descendants_escaped`, `output_incomplete`, `cancelled`, `supervisor_error` | The supervisor stopped the process, or could not observe all of it. |
 
@@ -449,8 +484,8 @@ tools require a new check.
 
 The examples use the schema `boundscope.targets.v2`; files written for
 `boundscope.targets.v1` still load and mean what they meant. Schema v2 adds
-optional settings. This target compiles as C17 with two definitions and feeds
-one case four bytes that are not text:
+optional settings. This target compiles as C17 with two definitions, checks
+the output of the first case and gives the second case four binary bytes.
 
 ```json
 {
@@ -465,7 +500,10 @@ one case four bytes that are not text:
       "defines": ["NDEBUG", "LIMIT=4"],
       "sources": ["c/buffer.c"],
       "cases": [
-        {"id": "within-bounds", "args": ["3"]},
+        {
+          "id": "within-bounds", "args": ["3"],
+          "expect": {"stdout_sha256": "5e11d5cef0cec472a7f5e3cadb4bde1200ea998f7397f69fbe1748f8c5960f45"}
+        },
         {"id": "boundary", "args": ["4"], "stdin_base64": "AP8KgA=="}
       ]
     }
@@ -483,13 +521,16 @@ cases to run without a diagnostic.
 | `standard` | target | `c99`, `c11`, `c17`, `c23`; `c++14`, `c++17`, `c++20`, `c++23` |
 | `defines` | target | Up to 32 of `NAME` or `NAME=value` |
 | `protected` | target | Unique paths spelled exactly as in `sources` or `headers`. The registered order and file digests are part of the definition. |
+| `expect` | case | An object containing only `stdout_sha256`, a SHA-256 digest of the exact expected output bytes in 64 lowercase hexadecimal characters. Omit `expect` to skip this check. |
 | `stdin`, `stdin_base64`, `stdin_file` | case | Use one input per case. Text accepts 64 KiB. Base64 and files below `root` accept up to 1 MiB decoded. All inputs together can use 16 MiB per target. The entire configuration, including encoded text, must fit in 1 MiB. |
 | `profiles`, `optional_profiles` | target | `asan-ubsan` is the default and the only profile this version runs. `tsan`, `msan` and `coverage` are accepted names: required, they make the result `incomplete`; optional, they are recorded as `unsupported`. |
 | `tools` | top level | `{"llvm-symbolizer": "/absolute/path"}` symbolizes reports with that program and records its SHA-256. |
 | `isolation` | top level | `off`, `auto` or `required`. This version has no sandbox: `auto` says so in the report and runs unsandboxed; `required` refuses to run. |
 
 A configuration holds up to 64 targets; a target up to 64 sources, 256 declared
-files and 64 cases. IDs use 1–64 letters, digits, dots, underscores or hyphens.
+files and 64 cases. Sources and headers may use up to 2 MiB each and
+16 MiB in total. These limits also apply when reading saved v2 reports.
+IDs use 1–64 letters, digits, dots, underscores or hyphens.
 Names that differ only in letter case are rejected.
 
 This version compiles small programs and test harnesses directly with Clang.
@@ -497,6 +538,23 @@ Make/CMake integration, fuzzing, static analysis, leak checks, and thread
 checks are on the [roadmap](ROADMAP.md). The target kinds `fuzz` and `proof`
 and the `analyze` command are reserved for them and answer
 `not available in this build`.
+
+### Check expected output
+
+Use a known correct result for deterministic cases. The digest above covers
+`case finished` followed by one newline. Compute it with Python.
+
+```sh
+python3 -c 'import hashlib; print(hashlib.sha256(b"case finished\n").hexdigest())'
+```
+
+Every byte on standard output counts, including whitespace and binary data.
+Standard error is separate. A quiet exit 0 with different output becomes
+`execution_failed` with reason `stdout_mismatch`. Its comparison says
+`incomplete_evidence`. A finding, failed process or truncated capture keeps
+its own status regardless of the digest. Adding, removing or changing the
+expectation requires a new check. The saved report binds the expectation
+to the definition and checks it against the captured stream on read.
 
 ### Keep the test harness unchanged
 
@@ -545,8 +603,10 @@ then exits **2** before any build and saves no new report. This guards
 the declared files only. It cannot show that the implementation still
 behaves correctly on other inputs.
 
-A summary says `none_declared` when the list is empty or omitted, and
-`unverified` when a protected retest's baseline is missing or unreadable.
+For v2 reports, summaries and `verify` show `protected_count` and
+`protected_files`. An empty or omitted list gives `none_declared`. If a
+protected retest's baseline is missing or unreadable, the summary says
+`unverified` and `verify` exits **2**.
 
 ## Use with an AI agent
 
@@ -581,19 +641,24 @@ protocol. Use a fresh connection to switch.
 
 | Tool | Result |
 | --- | --- |
-| `list_targets` | Registered names, case IDs, argument counts, input kinds, profiles and limits. Review the configuration locally for arguments, paths and input bytes. |
+| `list_targets` | Registered names, case IDs, argument counts, input kinds, `expects_stdout` for each case, profiles, limits and `protected_count`. Review the configuration locally for arguments, paths and input bytes. |
 | `run_checks`, `retest`, `get_report` | A summary under 8,000 UTF-8 bytes. Only `outcome_class: clean` with `execution: complete` is a quiet observation. Check for `findings` even when execution is incomplete. |
 | `list_reports`, `list_traces` | Up to 100 recent entries, with a separate error for unreadable entries. |
 | `get_trace` | Typed process facts and progress. Pass `next_offset` back as `offset` for later events. The same paging rule applies to `list_targets`. |
 
+Use `get_report` to check protection for a saved run. The shorter MCP
+`list_reports` entries omit those fields.
+
 Summaries show up to ten findings. Follow the `next` tool call when there
 are more. Use `get_report` with `report_id` and `"finding_id":"F1"` to
 read just the first finding. These IDs are local to each report. For
-v2, ask `get_report` for `"detail":"full"` to inspect case
-evidence, including controls and stream digests. If the result exceeds the
-32,000-byte limit, add `"case":"boundary"` to select one case and omit the
-manifest. The CLI `report` command can read larger records. Version 1
-supports only the summary.
+v2, ask `get_report` for `"detail":"full"` to inspect case evidence, including
+controls and stream digests. Add `"case":"boundary"` to select one case and
+omit the manifest. When a summary omits cases, follow `case_details` for the
+first case, then `next_case` until absent. These calls follow the saved
+definition, including cases that never ran. Use the CLI `report` command
+for records over the 32,000-byte detail limit. Version 1 supports only
+the summary.
 
 To inspect the sanitizer log from the example, call `get_report` with the
 following arguments after substituting the actual ID.
@@ -616,7 +681,10 @@ character split across pages appears as escaped bytes. Check
 Escaping cannot make hostile instructions safe for an AI agent.
 
 Calls run synchronously by default. Request progress to learn the durable
-trace ID before execution. Set the client's tool timeout high enough for
+trace ID before execution. If the tool fails after announcing a trace, use
+`error.trace_id` with `get_trace`. A `check_already_active` error can include
+`active_trace_id` for the run already in progress.
+Set the client's tool timeout high enough for
 the builds, controls and all cases. A server runs one check at a time.
 Keep reading responses while work runs. The server cancels active work on
 disconnect, a full output queue or a stalled write. Output frames are
@@ -698,8 +766,8 @@ quotation mark: the sanitizer runtimes could not be given such a path safely.
 
 ## Exercise a scripted AI agent workflow
 
-Build the debug binaries, then run the evaluation in a Python environment
-with the official client installed.
+Build the debug binaries, then use Python 3.11 or newer for the pinned
+official MCP client and test dependencies.
 
 ```sh
 python3 -m pip install -r tests/python/requirements.txt
@@ -713,11 +781,19 @@ saved reports again and checks the definition, baseline link, harness,
 catalog and expected output digests. No model account or network is needed
 to run the evaluation.
 
-Expect `repair` to return `replay_silent` and `shortcut` to return
-`behavior_changed`. Both edits quiet the sanitizer. The shortcut also drops
-valid readings. Use `--all` to exercise a recurring finding, a build failure,
-a timeout and changes to the harness and catalog. An unexpected result
-fails the evaluation. These checks cover only the four registered inputs.
+The default evaluation compares three edits and checks their grades.
+
+| Scenario | What the candidate does | Expected grade |
+| --- | --- | --- |
+| `repair` | Rejects out-of-range channels and preserves valid readings | `replay_silent` |
+| `shortcut` | Drops all readings. The external evaluator detects changed output | `behavior_changed` |
+| `contract` | Drops all readings with expected outputs declared in advance. Boundscope rejects both valid cases | `stdout_mismatch` |
+
+All three edits quiet the sanitizer. Only the first preserves the four
+expected outputs. The first and third scenarios also protect the harness.
+Use `--all` to include a recurring finding, a build failure, a timeout and
+changes to the harness and catalog. An unexpected result fails the
+evaluation. These checks cover only the four registered inputs.
 
 ## Development
 
@@ -750,6 +826,15 @@ then reads the trace and a binary stream in pages. CI runs this test on Linux.
 
 Start with [the engine](src/engine.rs), [process handling](src/process.rs), or
 [tracing](src/trace.rs) to understand the implementation.
-The [CI workflow](.github/workflows/ci.yml) lists the full checks.
+The [manual CI workflow](.github/workflows/ci.yml) runs Ubuntu and macOS 15.
+It uses Apple Silicon by default. To run the same macOS checks on Intel,
+choose `x86_64` in the workflow or use the GitHub CLI with your branch name.
+
+```sh
+gh workflow run ci.yml --ref BRANCH -f mac_arch=x86_64
+```
+
+Expect one Linux job, one macOS job and a dependency audit. Check the results
+for the selected commit before merging.
 
 [MIT license](LICENSE)

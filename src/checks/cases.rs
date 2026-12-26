@@ -7,7 +7,7 @@
 use super::{ComparisonDetail, Context, Prepared, Verdict};
 use crate::{
     Result,
-    config::{Catalog, INPUT_BYTES, TOTAL_INPUT_BYTES, Target, TargetKind},
+    config::{Catalog, ExpectedOutput, INPUT_BYTES, TOTAL_INPUT_BYTES, Target, TargetKind},
     diagnostics::{self, CWE_MAPPING, Finding, SourceContext},
     digest,
     files::Directory,
@@ -88,25 +88,35 @@ pub struct CaseResult {
     pub streams: Streams,
 }
 
+// Use the digest of the exact captured bytes. The report reader checks the
+// stream record against the manifest and the file, including empty streams.
+fn stdout_matches(expect: Option<&ExpectedOutput>, stdout: &StreamRecord) -> bool {
+    expect.is_none_or(|expected| expected.stdout_sha256 == stdout.sha256)
+}
+
 impl CaseResult {
     /// Whether the recorded facts support the status, the reason and the
     /// reporter. These relations hold for every run [`instrument::observe`]
     /// can produce, so a saved report that breaks one was edited.
-    fn consistent(&self) -> bool {
+    fn consistent(&self, expect: Option<&ExpectedOutput>) -> bool {
         let Some(log) = &self.streams.sanitizer_log else {
             return false;
         };
         let quiet = log.bytes == 0 && self.findings.is_empty();
         let exit = self.process.exit_code;
+        let matches = stdout_matches(expect, &self.streams.stdout);
         let explained = match (
             CaseStatus::from_termination(self.process.termination),
             self.status,
             self.reason,
         ) {
             (Some(forced), status, None) => forced == status,
-            (None, CaseStatus::NoErrorObserved, None) => quiet && self.process.succeeded(),
+            (None, CaseStatus::NoErrorObserved, None) => {
+                quiet && self.process.succeeded() && matches
+            }
             (None, CaseStatus::SanitizerError, None) => !self.findings.is_empty(),
             (None, status, Some(reason)) if reason.status() == status => match reason {
+                Reason::StdoutMismatch => quiet && self.process.succeeded() && !matches,
                 Reason::NonzeroExit => {
                     quiet && exit.is_some_and(|code| code != 0 && code != SANITIZER_EXIT)
                 }
@@ -666,7 +676,7 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                 private_dir(&case_directory.join("home"))?;
                 private_dir(&case_directory.join("tmp"))?;
                 private_dir(&logs)?;
-                let observed = instrument::observe(
+                let mut observed = instrument::observe(
                     instrument::Run {
                         plan: planned,
                         program: &built.path,
@@ -683,6 +693,14 @@ pub fn run(context: Context<'_>) -> Result<Verdict> {
                     staging,
                     trace,
                 )?;
+                // Output can only lower a quiet observation. Preserve every
+                // diagnostic, process failure and report-channel failure.
+                if observed.status == CaseStatus::NoErrorObserved
+                    && !stdout_matches(case.expect.as_ref(), &observed.streams.stdout)
+                {
+                    observed.status = CaseStatus::ExecutionFailed;
+                    observed.reason = Some(Reason::StdoutMismatch);
+                }
                 cases.push(CaseResult {
                     id: case.id.clone(),
                     status: observed.status,
@@ -792,7 +810,9 @@ impl Evidence {
                 }
             }
             for case in &run.cases {
-                if case.status == CaseStatus::NoErrorObserved {
+                if case.status == CaseStatus::NoErrorObserved
+                    || case.reason == Some(Reason::StdoutMismatch)
+                {
                     checks.push((&case.streams, false));
                 } else if case.reason == Some(Reason::ReportOutsideChannel) {
                     checks.push((&case.streams, true));
@@ -954,7 +974,7 @@ impl Evidence {
             {
                 return mismatch("executed cases differ from the definition");
             }
-            for case in &run.cases {
+            for (case, registered) in run.cases.iter().zip(&target.cases) {
                 if !consistent_process(&case.process, &case.streams, limit)
                     || case.streams.sanitizer_log.as_ref().is_some_and(|log| {
                         (log.truncated
@@ -962,7 +982,7 @@ impl Evidence {
                             && case.status != CaseStatus::SanitizerLogIncomplete)
                             || (!log.truncated && case.reason == Some(Reason::ReportTooLarge))
                     })
-                    || !case.consistent()
+                    || !case.consistent(registered.expect.as_ref())
                 {
                     return mismatch("a case status is not supported by its process and findings");
                 }
@@ -1268,21 +1288,21 @@ mod tests {
                 ..result(TimedOut, None, None, &found, b"report")
             },
         ] {
-            assert!(supported.consistent(), "{supported:#?}");
+            assert!(supported.consistent(None), "{supported:#?}");
         }
         let mut signalled = result(ExecutionFailed, Some(Reason::Signal), None, &[], b"");
-        assert!(!signalled.consistent());
+        assert!(!signalled.consistent(None));
         signalled.process.signal = Some(9);
-        assert!(signalled.consistent());
+        assert!(signalled.consistent(None));
         // A report header in what the case printed needs something printed,
         // and an empty channel.
         let outside = Some(Reason::ReportOutsideChannel);
         let mut printed = result(ExecutionFailed, outside, Some(0), &[], b"");
-        assert!(!printed.consistent());
+        assert!(!printed.consistent(None));
         printed.streams.stderr = StreamRecord::of(b"SUMMARY: AddressSanitizer: x", false);
-        assert!(printed.consistent());
+        assert!(printed.consistent(None));
         printed.streams.sanitizer_log = Some(StreamRecord::of(b"report", false));
-        assert!(!printed.consistent());
+        assert!(!printed.consistent(None));
 
         // What only an edit can produce.
         let mut unlogged = result(NoErrorObserved, None, Some(0), &[], b"");
@@ -1370,7 +1390,7 @@ mod tests {
                 ..result(NoErrorObserved, None, None, &[], b"")
             },
         ] {
-            assert!(!edited.consistent(), "{edited:#?}");
+            assert!(!edited.consistent(None), "{edited:#?}");
         }
     }
 

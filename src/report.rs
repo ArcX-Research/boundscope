@@ -4,7 +4,7 @@
 use crate::{
     Result,
     checks::{ComparisonDetail, Evidence, Plan},
-    config::{Target, relative_path},
+    config::{FILE_BYTES, TOTAL_SOURCE_BYTES, Target, relative_path},
     digest,
     files::{Directory, rename_new},
     isolation::{Isolation, IsolationFacts, Policy},
@@ -141,10 +141,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// The compact form returned to agents; `get_report` has the full record.
-    pub fn summary(&self) -> Value {
-        let mut summary = self.evidence.summarize(self);
-        let protection = if self.definition.target.protected.is_empty() {
+    /// A retest can establish unchanged files only against a verified
+    /// baseline. This is a fact about the store at the time of the read.
+    pub(crate) fn protected_files(&self) -> &'static str {
+        if self.definition.target.protected.is_empty() {
             "none_declared"
         } else {
             match &self.comparison {
@@ -152,7 +152,12 @@ impl Report {
                 Some(comparison) if comparison.baseline == Some(Baseline::Verified) => "unchanged",
                 Some(_) => "unverified",
             }
-        };
+        }
+    }
+
+    /// The compact form returned to agents; `get_report` has the full record.
+    pub fn summary(&self) -> Value {
+        let mut summary = self.evidence.summarize(self);
         for (key, value) in [
             ("schema", json!(self.schema)),
             ("id", json!(self.id)),
@@ -163,7 +168,11 @@ impl Report {
             ("outcome", json!(self.outcome)),
             ("execution", json!(self.execution)),
             ("comparison", json!(self.comparison)),
-            ("protected_files", json!(protection)),
+            ("protected_files", json!(self.protected_files())),
+            (
+                "protected_count",
+                json!(self.definition.target.protected.len()),
+            ),
             ("limitations", json!(self.limitations)),
         ] {
             summary.insert(key.into(), value);
@@ -194,7 +203,7 @@ pub(crate) fn valid_origin(version: &str, os: &str, architecture: &str) -> bool 
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-pub(crate) fn valid_digest(value: &str) -> bool {
+pub fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -774,6 +783,18 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
             > EVIDENCE_BYTES as u64
     {
         return Err("invalid saved evidence manifest".into());
+    }
+    // Project files have tighter limits than streams and other evidence.
+    // Apply the same per-file and aggregate limits as snapshot creation
+    // before reading any file named by the manifest.
+    let mut source_bytes = 0;
+    for file in &report.files {
+        if file.path.starts_with("project") {
+            if file.bytes > FILE_BYTES || file.bytes > TOTAL_SOURCE_BYTES - source_bytes {
+                return Err("saved sources and headers exceed snapshot limits".into());
+            }
+            source_bytes += file.bytes;
+        }
     }
     let mut expected: BTreeSet<PathBuf> = definition
         .target

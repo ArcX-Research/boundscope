@@ -1,5 +1,6 @@
 """CLI and raw stdio lifecycle regressions; requires only the Python standard library."""
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -171,6 +172,93 @@ class Interfaces(unittest.TestCase):
         version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
         self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
 
+    def test_expected_output_presence_and_failure_are_visible_without_printed_bytes(self):
+        self.document["schema"] = "boundscope.targets.v2"
+        cases = self.document["targets"][0]["cases"]
+        expected = sha256(b"received: hello\n").hexdigest()
+        cases[0]["expect"] = {"stdout_sha256": expected}
+        cases.append({"id": "unchecked", "args": ["safe"], "stdin": "hello\n"})
+        self.save_config()
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        original = json.loads(checked.stdout)
+        session = self.session()
+        session.initialize()
+        session.send("tools/call", {"name": "list_targets", "arguments": {}}, 2)
+        listed = session.receive(2)["result"]["structuredContent"]["targets"][0]
+        self.assertEqual([case["expects_stdout"] for case in listed["cases"]], [True, False])
+        self.assertNotIn(expected, json.dumps(listed))
+
+        marker = "PRIVATE_STDOUT_CANARY"
+        (self.root / "cases.c").write_text(
+            '#include <stdio.h>\nint main(void) { puts("' + marker + '"); return 0; }\n'
+        )
+        session.send("tools/call", {"name": "retest", "arguments": {"report_id": original["id"]}}, 3)
+        retested = session.receive(3, timeout=60)["result"]
+        self.assertFalse(retested.get("isError"), retested)
+        self.assertNotIn(marker, json.dumps(retested))
+        summary = retested["structuredContent"]
+        self.assertEqual((summary["outcome_class"], summary["execution"]), ("incomplete", "incomplete"))
+        failed, unchecked = summary["profiles"][0]["cases"]
+        self.assertEqual((failed["status"], failed["reason"]), ("execution_failed", "stdout_mismatch"))
+        self.assertEqual(unchecked["status"], "no_error_observed")
+        self.assertEqual(summary["comparison"]["detail"]["profiles"][0]["cases"][0]["observation"],
+                         "incomplete_evidence")
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertEqual(json.loads(checked.stdout)["profiles"][0]["cases"][0]["reason"], "stdout_mismatch")
+
+    def test_cli_and_mcp_agree_on_protected_source_status(self):
+        session = self.session()
+        session.initialize()
+
+        ids = iter(range(2, 100))
+
+        def call(name, **arguments):
+            request_id = next(ids)
+            session.send("tools/call", {"name": name, "arguments": arguments}, request_id)
+            result = session.receive(request_id, timeout=60)["result"]
+            self.assertFalse(result.get("isError"), result)
+            return result["structuredContent"]
+
+        def protection(value, status):
+            self.assertEqual(value["protected_count"], 2)
+            self.assertEqual(value["protected_files"], status)
+
+        self.assertEqual(call("list_targets")["targets"][0]["protected_count"], 0)
+        self.document["schema"] = "boundscope.targets.v2"
+        target = self.document["targets"][0]
+        header = "private-harness.h"
+        (self.root / header).write_text("#define VALUE 42\n")
+        target["headers"] = [header]
+        target["protected"] = ["cases.c", header]
+        self.save_config()
+        listed = call("list_targets")["targets"][0]
+        self.assertEqual(listed["protected_count"], 2)
+        self.assertNotIn(header, json.dumps(listed))
+        first = call("run_checks", target="fixture")
+        second = call("retest", report_id=first["id"])
+        for summary, status in [(first, "recorded"), (second, "unchanged")]:
+            protection(summary, status)
+            report_id = summary["id"]
+            checked = self.cli("verify", report_id)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            protection(json.loads(checked.stdout), status)
+            for detail in ["summary", "findings", "full"]:
+                protection(call("get_report", report_id=report_id, detail=detail), status)
+        entries = call("list_reports")["reports"]
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertNotIn("protected_files", entry)
+            self.assertNotIn("protected_count", entry)
+
+        # A new read cannot keep claiming an unchanged harness after the
+        # baseline disappears. Offline verification requires the baseline.
+        (self.store / first["id"]).rename(self.root / "aside")
+        protection(call("get_report", report_id=second["id"]), "unverified")
+        protection(call("get_report", report_id=second["id"], detail="full", case="safe"), "unverified")
+        self.assertEqual(self.cli("verify", second["id"]).returncode, 2)
+
     def test_probe_errors_are_process_facts_and_never_echo_a_tool(self):
         tool = self.root / "compiler"
         tool.write_text("#!/bin/sh\nprintf '\\033]0;CANARY\\007' >&2\nexit 42\n")
@@ -240,6 +328,24 @@ class Interfaces(unittest.TestCase):
             os.close(writer)
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"could not write the result to standard output", result.stderr)
+
+    def test_agent_mode_handles_closed_stdout_for_results_and_errors(self):
+        for args in (["list-targets"], ["check"], ["check", "fixture"]):
+            with self.subTest(args=args):
+                reader, writer = os.pipe()
+                os.close(reader)
+                try:
+                    result = subprocess.run([str(CLI), "--agent", "--store", str(self.store), *args], cwd=self.root, stdout=writer,
+                                            stderr=subprocess.PIPE, timeout=60)
+                finally:
+                    os.close(writer)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn(b"panicked", result.stderr)
+        # The write failed, but the quiet observation was published.
+        report_id = re.search(rb"boundscope: trace ([a-f0-9]{32})", result.stderr)[1].decode()
+        saved = self.cli("--agent", "report", report_id)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(json.loads(saved.stdout)["outcome"], "no_errors_observed")
 
     def test_a_blocked_read_command_keeps_default_signal_actions(self):
         # Write more than fits in a pipe. Readiness tells us the CLI
@@ -390,6 +496,10 @@ class Interfaces(unittest.TestCase):
         original = self.cli("report", report_id)
         self.assertEqual(original.returncode, 0)
         self.assertIn("AddressSanitizer", original.stdout)
+        agent = self.cli("report", report_id, "--agent")
+        self.assertEqual(agent.returncode, 0)
+        self.assertEqual(json.loads(agent.stdout)["finding_count"], 1)
+        self.assertNotIn("AddressSanitizer", agent.stdout)
 
     def test_malformed_protocol_and_initialization(self):
         session = self.session()
@@ -528,6 +638,26 @@ class Interfaces(unittest.TestCase):
         path.write_text(path.read_text().splitlines()[0]+"\n")
         self.assertEqual(self.modern_request(later,"tasks/get",task_id,tasks=True)["result"]["status"],"failed")
 
+    def test_execution_error_correlates_only_to_its_own_trace(self):
+        session = self.session()
+        session.initialize()
+        request_id = "client-id-must-stay-out-of-traces"
+        session.send("tools/call", {"name": "run_checks", "arguments": {"target": "unknown"}}, request_id)
+        result = session.receive(request_id)["result"]
+        self.assertTrue(result["isError"])
+        error = json.loads(result["content"][0]["text"])["error"]
+        self.assertEqual(error["code"], "unknown_target")
+        self.assertRegex(error["trace_id"], r"^[0-9a-f]{32}$")
+        session.send("tools/call", {"name": "get_trace", "arguments": {"trace_id": error["trace_id"]}}, 3)
+        trace = session.receive(3)["result"]["structuredContent"]
+        self.assertEqual(trace["state"], "failed")
+        self.assertNotIn(request_id, json.dumps(trace))
+        # A rejected invocation has no trace, even when its request ID looks like one.
+        session.send("tools/call", {"name": "retest", "arguments": {}}, error["trace_id"])
+        rejected = session.receive(error["trace_id"])["result"]
+        self.assertTrue(rejected["isError"])
+        self.assertNotIn("trace_id", json.loads(rejected["content"][0]["text"])["error"])
+
     def test_task_completion_and_missing_evidence(self):
         owner = self.session()
         for target in ["unknown", "fixture"]:
@@ -543,6 +673,12 @@ class Interfaces(unittest.TestCase):
                 time.sleep(0.1)
             self.assertEqual(status["status"],"completed")
             self.assertEqual(status["result"]["isError"],target=="unknown")
+            if target == "unknown":
+                error = json.loads(status["result"]["content"][0]["text"])["error"]
+                self.assertEqual(error["trace_id"], task["taskId"])
+                self.assertEqual(error["code"], "operation_failed")
+                watcher = self.session()
+                self.assertEqual(self.modern_request(watcher,"tasks/get",task_id,tasks=True)["result"],status)
         self.assertEqual(status["result"]["structuredContent"]["outcome_class"],"clean")
         owner.process.stdin.close()
         owner.process.wait(timeout=5)
@@ -681,7 +817,12 @@ int main(int argc, char **argv) {
         live_trace = session.receive(15)["result"]["structuredContent"]
         self.assertEqual(live_trace["events"][-1]["detail"]["phase"], "case")
         session.send("tools/call", {"name": "run_checks", "arguments": {"target": "fixture"}}, 12)
-        self.assertTrue(session.receive(12)["result"]["isError"])
+        busy = session.receive(12)["result"]
+        self.assertTrue(busy["isError"])
+        error = json.loads(busy["content"][0]["text"])["error"]
+        self.assertEqual(error["code"], "check_already_active")
+        self.assertEqual(error["active_trace_id"], trace["trace_id"])
+        self.assertNotIn("trace_id", error)
         session.send("notifications/cancelled", {"requestId": 10, "reason": "test cancellation"})
         self.assert_cancelled_report()
         session.send("ping", {}, 13)

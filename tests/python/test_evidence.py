@@ -108,6 +108,8 @@ class Evidence(unittest.TestCase):
         result = json.loads(self.cli("verify", report_id).stdout)
         self.assertEqual(result["anchor"], "unanchored")
         self.assertEqual(result["report_sha256"], pin)
+        self.assertEqual(result["protected_files"], "none_declared")
+        self.assertEqual(result["protected_count"], 0)
         self.assertEqual(result["outcome"], "findings_observed")
         pinned = ("verify", report_id, "--expected-sha256", pin)
         self.assertEqual(json.loads(self.cli(*pinned).stdout)["anchor"], "digest_matched")

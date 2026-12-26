@@ -174,7 +174,11 @@ fn findings_page(summary: &mut Value, offset: usize, budget: usize) -> Result<()
     Ok(())
 }
 
-fn compact(mut value: Value) -> Result<Value> {
+fn case_request(id: &Value, case: &str) -> Value {
+    json!({"tool":"get_report","arguments":{"report_id":id,"detail":"full","case":case}})
+}
+
+fn compact(mut value: Value, first_case: Option<&str>) -> Result<Value> {
     annotate(&mut value);
     // For a large retest the case lists in the observation and comparison
     // can each exceed a context window. Keep profile/control status visible.
@@ -195,8 +199,9 @@ fn compact(mut value: Value) -> Result<Value> {
                 p["cases"] = json!([]);
             }
         }
-        value["case_details"] =
-            json!({"tool":"get_report","arguments":{"report_id":value["id"],"detail":"full"}});
+        if let Some(case) = first_case {
+            value["case_details"] = case_request(&value["id"], case);
+        }
     }
     value["findings"] = findings;
     findings_page(&mut value, 0, SUMMARY)?;
@@ -207,7 +212,8 @@ fn compact(mut value: Value) -> Result<Value> {
 }
 
 pub(super) fn summary(report: &Report) -> Result<Value> {
-    compact(report.summary())
+    let cases = &report.definition.target.cases;
+    compact(report.summary(), cases.first().map(|case| case.id.as_str()))
 }
 
 pub(super) fn page(value: &mut Value, key: &str, offset: usize) -> Result<()> {
@@ -238,16 +244,7 @@ pub(super) fn page(value: &mut Value, key: &str, offset: usize) -> Result<()> {
 
 pub(super) fn targets(engine: &Engine, offset: usize) -> Result<Value> {
     let catalog = crate::config::Catalog::load(&engine.config)?;
-    let targets:Vec<_> = catalog.targets.iter().map(|target| {
-        let cases:Vec<_> = target.cases.iter().map(|case| json!({
-            "id":case.id,"argument_count":case.args.len(),
-            "input":if case.stdin_file.is_some() {"file"} else if case.stdin_base64.is_some() {"base64"} else if !case.stdin.is_empty() {"text"} else {"empty"}
-        })).collect();
-        json!({"id":target.id,"kind":target.kind,"language":target.language,"standard":target.standard(),
-            "profiles":target.profiles,"optional_profiles":target.optional_profiles,
-            "cases":cases,"source_count":target.sources.len(),"limits":target.limits})
-    }).collect();
-    let mut list = json!({"targets":targets,"isolation":catalog.isolation});
+    let mut list = crate::agent::targets(&catalog);
     page(&mut list, "targets", offset)?;
     Ok(list)
 }
@@ -297,7 +294,9 @@ impl Inspect {
             Detail::Findings => {
                 let mut value = report.summary();
                 annotate(&mut value);
-                let mut detail = json!({"id":id, "finding_count":value["finding_count"], "findings":value["findings"].take()});
+                let mut detail = json!({"id":id, "finding_count":value["finding_count"],
+                    "protected_files":value["protected_files"], "protected_count":value["protected_count"],
+                    "findings":value["findings"].take()});
                 if let Some(filter) = self.finding_id {
                     let all = detail["findings"].as_array_mut().ok_or(INVALID)?;
                     let Some(index) = all
@@ -321,6 +320,7 @@ impl Inspect {
                 let mut value = json!({"id":id,"schema":report.schema,"target":report.definition.target.id,
                     "trace_id":report.trace_id,"outcome":report.outcome,"execution":report.execution,
                     "definition_sha256":report.definition_sha256,"comparison":report.comparison,
+                    "protected_files":report.protected_files(),"protected_count":report.definition.target.protected.len(),
                     "files":report.files,
                     "evidence":report.evidence,"limitations":report.limitations});
                 annotate(&mut value);
@@ -343,8 +343,12 @@ impl Inspect {
                     }
                 }
                 if let Some(case) = self.case {
-                    if !report.definition.target.cases.iter().any(|c| c.id == case) {
-                        return Err(INVALID.into());
+                    // Follow the saved plan, even if execution stopped early
+                    // or the live catalog has since changed.
+                    let cases = &report.definition.target.cases;
+                    let index = cases.iter().position(|c| c.id == case).ok_or(INVALID)?;
+                    if let Some(next) = cases.get(index + 1) {
+                        value["next_case"] = case_request(&value["id"], &next.id);
                     }
                     for path in ["/evidence/profiles", "/comparison/detail/profiles"] {
                         if let Some(profiles) =
@@ -398,7 +402,8 @@ mod tests {
         let entry = report_entry(
             json!({"id":"f".repeat(32),"trace_id":"f".repeat(32),"target":"a".repeat(64),
             "schema":"boundscope.report.v2","outcome":"no_errors_observed","execution":"complete",
-            "created_unix_ms":u64::MAX,"finding_count":65536}),
+            "created_unix_ms":u64::MAX,"finding_count":65536,
+            "protected_files":"none_declared","protected_count":0}),
         );
         assert!(json!({"reports":vec![entry;100]}).to_string().len() < DETAIL);
     }
@@ -422,11 +427,14 @@ mod tests {
     fn summaries_keep_count_and_incomplete_verdict_even_when_details_are_huge() {
         let findings = vec![json!({"location":{"function":"x".repeat(2048)}}); 64];
         let cases = vec![json!({"id":"y".repeat(64)}); 64];
-        let mut source = json!({"id":"a".repeat(32),"outcome":"findings_observed","execution":"incomplete","profiles":[{"cases":cases}], "comparison":{"detail":{"profiles":[{"cases":cases}]}},"findings":findings});
-        let short = compact(source.clone()).unwrap();
+        let mut source = json!({"id":"a".repeat(32),"protected_files":"unverified","protected_count":256,"outcome":"findings_observed","execution":"incomplete","profiles":[{"cases":cases}], "comparison":{"detail":{"profiles":[{"cases":cases}]}},"findings":findings});
+        let short = compact(source.clone(), Some("first")).unwrap();
         assert_eq!(short["outcome_class"], "findings");
         assert_eq!(short["execution"], "incomplete");
+        assert_eq!(short["protected_files"], "unverified");
+        assert_eq!(short["protected_count"], 256);
         assert_eq!(short["profiles"][0]["cases_omitted"], 64);
+        assert_eq!(short["case_details"]["arguments"]["case"], "first");
         assert_eq!(
             short["comparison"]["detail"]["profiles"][0]["cases_omitted"],
             64
@@ -436,6 +444,9 @@ mod tests {
         assert_eq!(short["findings_omitted"], 64 - count);
         assert_eq!(short["next"]["arguments"]["offset"], count);
         source["outcome"] = json!("no_errors_observed");
-        assert_eq!(compact(source).unwrap()["outcome_class"], "incomplete");
+        assert_eq!(
+            compact(source, Some("first")).unwrap()["outcome_class"],
+            "incomplete"
+        );
     }
 }

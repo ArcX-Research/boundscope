@@ -157,7 +157,7 @@ fn status(store: &Store, view: &TraceView) -> Result<Value> {
     let complete = |result: &mut Value, value: Result<Value>| {
         result["status"] = json!("completed");
         result["statusMessage"] = json!("Tool call ended. Inspect the returned result.");
-        result["result"] = stamp(tool_result(value));
+        result["result"] = stamp(tool_result(value, Some(&view.trace_id)));
     };
     match view.state {
         "unfinished" => {
