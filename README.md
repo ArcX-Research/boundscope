@@ -489,7 +489,9 @@ cases to run without a diagnostic.
 | `isolation` | top level | `off`, `auto` or `required`. This version has no sandbox: `auto` says so in the report and runs unsandboxed; `required` refuses to run. |
 
 A configuration holds up to 64 targets; a target up to 64 sources, 256 declared
-files and 64 cases. IDs use 1–64 letters, digits, dots, underscores or hyphens.
+files and 64 cases. Sources and headers may use up to 2 MiB each and
+16 MiB in total. These limits also apply when reading saved v2 reports.
+IDs use 1–64 letters, digits, dots, underscores or hyphens.
 Names that differ only in letter case are rejected.
 
 This version compiles small programs and test harnesses directly with Clang.
