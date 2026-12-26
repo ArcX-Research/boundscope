@@ -9,7 +9,7 @@ use boundscope::{
     instrument::Profile,
     model::{CaseStatus, Execution, Limitation, Outcome},
     process::Termination,
-    report::Store,
+    report::{RunLock, Store},
     stream::{StreamName, StreamRecord, StreamSource},
     trace::{self, Event, Phase},
 };
@@ -285,6 +285,12 @@ fn incomplete_executions_never_become_clean_results() {
     assert!(built(&timeout));
     assert_eq!(timeout.outcome, Outcome::Incomplete);
     assert_eq!(cases(&timeout)[0].status, CaseStatus::TimedOut);
+    // The limit of a case is not the limit of the profile's control: the
+    // instruments are verified however short the cases are meant to be.
+    assert_eq!(
+        wire(&profile(&timeout).controls.as_ref().unwrap().status),
+        "verified"
+    );
 }
 
 #[test]
@@ -509,9 +515,19 @@ fn cancellation_stops_active_processes_and_saves_incomplete_evidence() {
         assert!(Instant::now() < until, "the case did not start");
         thread::sleep(Duration::from_millis(20));
     }
+    // While its supervisor exists, a run is live to anyone who asks; this is
+    // how another process tells a running execution from an abandoned one.
+    let running = trace::list(fixture.store(), 20).unwrap();
+    let id = running[0]["trace_id"].as_str().unwrap().to_string();
+    assert_eq!(running[0]["state"], "unfinished");
+    assert!(RunLock::is_live(fixture.store(), &id).unwrap());
     let cancelled = Instant::now();
     signal.store(true, Ordering::Release);
     let report = worker.join().unwrap().unwrap();
+    assert_eq!(report.trace_id, id);
+    assert!(!RunLock::is_live(fixture.store(), &id).unwrap());
+    let locks = fs::read_dir(fixture.store().root.join("locks")).unwrap();
+    assert_eq!(locks.count(), 0);
     assert_eq!(report.execution, Execution::Cancelled);
     assert_eq!(report.outcome, Outcome::Incomplete);
     assert_eq!(cases(&report)[0].status, CaseStatus::Cancelled);

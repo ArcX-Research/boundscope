@@ -9,7 +9,7 @@
 use crate::{
     Result,
     isolation::Isolation,
-    process::{self, Invocation},
+    process::{self, Invocation, Termination},
     trace::Trace,
 };
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,10 @@ pub const KNOWN_TOOLS: [&str; 5] = [
 
 /// Largest executable that is fingerprinted.
 pub const TOOL_BYTES: u64 = 512 * 1024 * 1024;
-const PROBE_TIMEOUT_MS: u64 = 5000;
+/// Longest a tool may take to answer one question about itself. Answers
+/// take milliseconds; the first start of a program on a busy machine can
+/// take seconds, and a slow answer is not a wrong compiler.
+const PROBE_TIMEOUT_MS: u64 = 30_000;
 const PROBE_OUTPUT_BYTES: usize = 16_384;
 /// Longest version text that is recorded.
 pub const VERSION_BYTES: usize = 512;
@@ -156,6 +159,10 @@ impl Probe<'_> {
             self.cancel,
         )?;
         self.trace.process(&answer.result)?;
+        // A cancelled question says nothing about the tool that was asked.
+        if answer.result.termination == Termination::Cancelled {
+            return Err("cancelled before the toolchain was identified".into());
+        }
         let stdout = String::from_utf8_lossy(&answer.stdout);
         Ok(if answer.result.succeeded() && !stdout.trim().is_empty() {
             Ok(stdout.trim().to_string())

@@ -505,12 +505,19 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
     if definition.plan.operation() != definition.operation
         || report.evidence.operation() != definition.operation
         || report.isolation.policy != definition.isolation
-        || report.comparison.as_ref().is_some_and(|comparison| {
-            comparison.detail.operation() != definition.operation
-                || !valid_report_id(&comparison.baseline_report_id)
-        })
+        || report
+            .comparison
+            .as_ref()
+            .is_some_and(|comparison| comparison.detail.operation() != definition.operation)
     {
         return Err("saved report parts describe different operations".into());
+    }
+    if report
+        .comparison
+        .as_ref()
+        .is_some_and(|comparison| !valid_report_id(&comparison.baseline_report_id))
+    {
+        return Err("saved comparison does not name a baseline report".into());
     }
     // The manifest lists exactly the files this definition and evidence call
     // for, and each of them still has its recorded size and digest. A stream

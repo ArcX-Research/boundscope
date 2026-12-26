@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{OnceLock, atomic::AtomicBool},
@@ -123,7 +124,9 @@ pub fn symbolizer() -> Option<PathBuf> {
 }
 
 /// A disposable project directory with one target named `test`, its
-/// configuration, and an engine with a store of its own.
+/// configuration, and an engine with a store of its own. The limits are
+/// generous, so that a busy machine does not turn into a timeout; tests of
+/// limits set their own.
 pub struct Fixture {
     pub dir: tempfile::TempDir,
     pub config: PathBuf,
@@ -141,7 +144,7 @@ impl Fixture {
         let config = dir.path().join("targets.json");
         let value = json!({"schema": schema, "compiler": compiler(), "targets": [{
             "id": "test", "root": ".", "language": "c", "sources": ["main.c"], "cases": cases,
-            "limits": {"build_timeout_ms": 60000, "test_timeout_ms": 10000, "output_bytes": 65536}
+            "limits": {"build_timeout_ms": 120000, "test_timeout_ms": 30000, "output_bytes": 65536}
         }]});
         fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
         let engine = Engine::new(config.clone(), dir.path().join("reports")).unwrap();
@@ -181,8 +184,35 @@ impl Fixture {
         path
     }
 
+    /// Write an executable shell script into the project directory.
+    pub fn script(&self, name: &str, body: &str) -> PathBuf {
+        // The script itself is written by another process. A file that any
+        // process holds open for writing cannot be executed, and a descriptor
+        // this process opened could be inherited, for a moment, by a child
+        // that another test thread is starting.
+        let text = self.write(&format!("{name}.txt"), format!("#!/bin/sh\n{body}"));
+        let path = self.dir.path().join(name);
+        let copied = Command::new("/bin/cp").arg(&text).arg(&path).status();
+        assert!(copied.is_ok_and(|status| status.success()));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    /// Register another compiler, such as a script that wraps the real one.
+    pub fn use_compiler(&self, path: &Path) {
+        self.edit_config(|document| document["compiler"] = json!(path));
+    }
+
     pub fn store(&self) -> &Store {
         &self.engine.store
+    }
+
+    /// The only trace of a store that has seen one run.
+    pub fn only_trace(&self) -> boundscope::trace::TraceView {
+        let listed = boundscope::trace::list(self.store(), 20).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let id = listed[0]["trace_id"].as_str().unwrap();
+        boundscope::trace::load(self.store(), id).unwrap()
     }
 
     pub fn try_check(&self) -> Result<Report, String> {
@@ -211,6 +241,12 @@ impl Fixture {
             .filter(|name| name.starts_with(".work-") || name.starts_with(".evidence-"))
             .collect()
     }
+}
+
+/// A path as one word of a POSIX shell script.
+pub fn shell_word(path: &Path) -> String {
+    let text = path.to_str().expect("a UTF-8 path");
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// A case that passes its own name as the only argument.

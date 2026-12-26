@@ -870,11 +870,30 @@ pub fn control_path(profile: Profile) -> PathBuf {
     Path::new("controls").join(format!("{}.c", profile.name()))
 }
 
+/// The least time and output a control is given.
+const CONTROL_LIMITS: Limits = Limits {
+    build_timeout_ms: 60_000,
+    test_timeout_ms: 30_000,
+    output_bytes: 65_536,
+};
+
+/// Limits for a profile's control: the target's, and never less than
+/// [`CONTROL_LIMITS`]. A target's limits describe the target; a control cut
+/// short by a limit meant for a fast case would read as a broken instrument.
+fn control_limits(target: &Limits) -> Limits {
+    Limits {
+        build_timeout_ms: target.build_timeout_ms.max(CONTROL_LIMITS.build_timeout_ms),
+        test_timeout_ms: target.test_timeout_ms.max(CONTROL_LIMITS.test_timeout_ms),
+        output_bytes: target.output_bytes.max(CONTROL_LIMITS.output_bytes),
+    }
+}
+
 pub struct ControlRunner<'a> {
     pub compiler: &'a Path,
     /// A private directory for this profile; the control lives beneath it.
     pub working: &'a Path,
     pub staging: &'a mut Staging,
+    /// The target's limits; see [`control_limits`].
     pub limits: &'a Limits,
     pub isolation: &'a Isolation,
     pub cancel: &'a AtomicBool,
@@ -888,6 +907,7 @@ pub struct ControlRunner<'a> {
 /// fake a control.
 pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Controls> {
     let spec = spec(plan.profile);
+    let limits = &control_limits(runner.limits);
     let relative = control_path(plan.profile);
     let source = runner
         .staging
@@ -906,7 +926,7 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
             arguments,
             program: &program,
             cwd: &directory,
-            limits: runner.limits,
+            limits,
             isolation: runner.isolation,
             cancel: runner.cancel,
             staging: &mut *runner.staging,
@@ -938,7 +958,7 @@ pub fn run_controls(plan: &ProfilePlan, runner: ControlRunner<'_>) -> Result<Con
                         .working
                         .join("logs")
                         .join(format!("control-{}", control.mode)),
-                    limits: runner.limits,
+                    limits,
                     isolation: runner.isolation,
                     cancel: runner.cancel,
                     context: &context,

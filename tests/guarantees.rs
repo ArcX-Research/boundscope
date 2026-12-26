@@ -1,0 +1,826 @@
+//! Guarantees that hold whatever a program under test, a compiler or an
+//! edited store does: nothing unverified is published, nothing unsupported
+//! counts as clean, and a saved report is believed only as far as its
+//! evidence goes.
+mod common;
+
+use boundscope::{
+    checks::cases::{Observation, ProfileStatus},
+    diagnostics::Sanitizer,
+    instrument::{ControlStatus, Profile},
+    isolation::Policy,
+    model::{CaseStatus, Limitation, Outcome, OutcomeClass},
+    trace::{Event, Phase},
+};
+use common::{
+    Fixture, build_stderr, built, case, cases, comparison, evidence, executed, profile, require,
+    shell_word, stdout, wire,
+};
+use serde_json::{Value, json};
+use std::{fs, sync::atomic::AtomicBool};
+
+const CASES: &str = include_str!("fixtures/c/cases.c");
+
+/// The phase a failed run stopped in, and whether it was cancelled.
+fn failure(fixture: &Fixture) -> (Phase, bool) {
+    let trace = fixture.only_trace();
+    match trace.events.last().unwrap().detail {
+        Event::Failed {
+            phase, cancelled, ..
+        } => {
+            assert_eq!(trace.state, if cancelled { "cancelled" } else { "failed" });
+            (phase, cancelled)
+        }
+        ref other => panic!("expected a failure, found {other:?}"),
+    }
+}
+
+/// Nothing was published and nothing was left behind.
+fn assert_nothing_published(fixture: &Fixture) {
+    assert!(fixture.store().list(20).unwrap().is_empty());
+    assert!(fixture.leftovers().is_empty());
+}
+
+/// Synthetic: with `replace` the program swaps its own executable for a
+/// script that always succeeds; with `oob` it writes past an allocation.
+const REPLACE: &str = r##"#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    if (!strcmp(argv[1], "replace")) {
+        if (unlink(argv[0]) != 0) return 3;
+        FILE *file = fopen(argv[0], "w");
+        if (!file) return 4;
+        fputs("#!/bin/sh\nexit 0\n", file);
+        if (fclose(file) != 0 || chmod(argv[0], 0700) != 0) return 5;
+        puts("replaced");
+        return 0;
+    }
+    if (!strcmp(argv[1], "oob")) {
+        volatile int *values = malloc(4 * sizeof(*values));
+        if (!values) return 2;
+        /* Deliberate fault: index 4 is one past the allocation. */
+        values[4] = 1;
+        free((void *)values);
+    }
+    return 0;
+}
+"##;
+
+#[test]
+fn a_case_that_replaces_the_built_program_stops_the_run_unpublished() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let changed = "built program changed during execution; evidence was not published";
+    // The first case replaces the program with one that always exits 0. The
+    // second case would then pass; it is never started.
+    let fixture = Fixture::new(REPLACE, vec![case("replace"), case("oob")]);
+    let error = fixture.try_check().unwrap_err();
+    assert!(error.contains(changed), "{error}");
+    assert_eq!(failure(&fixture), (Phase::Case, false));
+    assert_nothing_published(&fixture);
+
+    // As the last case, the replacement is found before publication.
+    let fixture = Fixture::new(REPLACE, vec![case("oob"), case("replace")]);
+    let error = fixture.try_check().unwrap_err();
+    assert!(error.contains(changed), "{error}");
+    assert_eq!(failure(&fixture), (Phase::Verification, false));
+    assert_nothing_published(&fixture);
+
+    // The same program without the replacing case is an ordinary finding.
+    let fixture = Fixture::new(REPLACE, vec![case("oob")]);
+    assert_eq!(fixture.check().outcome, Outcome::FindingsObserved);
+}
+
+#[test]
+fn a_compiler_that_changes_while_it_is_used_is_not_published() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe")]);
+    // Answers questions about itself unchanged; appends to itself whenever
+    // it compiles.
+    let wrapper = fixture.script(
+        "wrapper",
+        &format!(
+            "case \"$1\" in\n--version|-print-*|-dumpmachine) ;;\n*) echo '# compiled' >> \"$0\" ;;\nesac\nexec {} \"$@\"\n",
+            shell_word(&common::compiler())
+        ),
+    );
+    fixture.use_compiler(&wrapper);
+    let error = fixture.try_check().unwrap_err();
+    assert!(
+        error.contains("compiler changed during execution; evidence was not published"),
+        "{error}"
+    );
+    assert_eq!(failure(&fixture), (Phase::Verification, false));
+    assert_nothing_published(&fixture);
+}
+
+#[test]
+fn a_compiler_that_drops_the_instrumentation_never_yields_a_clean_result() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    // Builds everything it is asked to build, without any sanitizer.
+    let wrapper = fixture.script(
+        "wrapper",
+        &format!(
+            "for argument do\n  shift\n  case \"$argument\" in\n    -fsanitize*|-fno-sanitize*) ;;\n    *) set -- \"$@\" \"$argument\" ;;\n  esac\ndone\nexec {} \"$@\"\n",
+            shell_word(&common::compiler())
+        ),
+    );
+    fixture.use_compiler(&wrapper);
+    let report = fixture.check();
+    assert!(built(&report), "{}", build_stderr(&fixture, &report));
+    let run = profile(&report);
+    // The control with a known fault reported nothing: the instruments are
+    // not working, and the profile says so.
+    let controls = run.controls.as_ref().unwrap();
+    assert_eq!(controls.status, ControlStatus::Failed, "{controls:#?}");
+    assert_eq!(run.status, ProfileStatus::InstrumentUnverified);
+    // The cases still ran, and the overflow went unreported.
+    assert_eq!(cases(&report).len(), 2);
+    assert_eq!(
+        executed(&report, "safe").status,
+        CaseStatus::NoErrorObserved
+    );
+    assert!(cases(&report).iter().all(|case| case.findings.is_empty()));
+    // No finding and no failed case, and still not a clean result.
+    assert_eq!(report.outcome, Outcome::Incomplete);
+    assert_eq!(report.outcome.class(), OutcomeClass::Incomplete);
+    assert!(report.limitations.contains(&Limitation::ControlsFailed {
+        profile: Profile::AsanUbsan
+    }));
+    let summary = report.summary();
+    assert_eq!(summary["profiles"][0]["status"], "instrument_unverified");
+    assert_eq!(summary["profiles"][0]["controls"], "failed");
+    fixture.store().load(&report.id).unwrap();
+}
+
+#[test]
+fn only_a_compiler_that_identifies_as_clang_is_used() {
+    let fixture = Fixture::new("int main(void) { return 0; }\n", vec![case("safe")]);
+    for (body, expected) in [
+        (
+            "echo 'gcc (GCC) 13.2.0'\n",
+            "compiler must successfully identify itself as Clang (exited): its version does not name Clang",
+        ),
+        (
+            "exit 3\n",
+            "compiler must successfully identify itself as Clang (exited)",
+        ),
+        // Claims the name, and cannot say which driver it runs.
+        (
+            "echo 'clang version 99.0.0'\n",
+            "compiler did not answer -print-prog-name=clang with an absolute path",
+        ),
+    ] {
+        let fixture = Fixture::new("int main(void) { return 0; }\n", vec![case("safe")]);
+        fixture.use_compiler(&fixture.script("compiler", body));
+        let error = fixture.try_check().unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(failure(&fixture), (Phase::Toolchain, false));
+        assert_nothing_published(&fixture);
+    }
+    drop(fixture);
+}
+
+#[test]
+fn required_isolation_stops_before_anything_runs_and_auto_is_recorded() {
+    let fixture = Fixture::v2(CASES, vec![case("safe")]);
+    fixture.edit_config(|document| document["isolation"] = json!("required"));
+    let error = fixture.try_check().unwrap_err();
+    assert!(
+        error.contains(
+            "isolation is required, but this build has no isolation backend; nothing was compiled or executed"
+        ),
+        "{error}"
+    );
+    assert_eq!(failure(&fixture), (Phase::Isolation, false));
+    // Not even the compiler was asked for its version.
+    let trace = fixture.only_trace();
+    assert!(
+        !trace
+            .events
+            .iter()
+            .any(|record| matches!(record.detail, Event::ProcessFinished { .. }))
+    );
+    assert_nothing_published(&fixture);
+
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::v2(CASES, vec![case("safe")]);
+    fixture.edit_config(|document| document["isolation"] = json!("auto"));
+    let report = fixture.check();
+    assert_eq!(report.outcome, Outcome::NoErrorsObserved, "{report:#?}");
+    assert_eq!(report.definition.isolation, Policy::Auto);
+    assert_eq!(
+        wire(&report.isolation),
+        json!({"policy": "auto", "backend": "none", "verified": false, "detail": "no_backend"})
+    );
+    assert!(
+        report
+            .limitations
+            .contains(&Limitation::IsolationUnavailable)
+    );
+    assert!(!report.limitations.contains(&Limitation::NotSandboxed));
+    // The policy is part of the definition: a retest under another policy
+    // would not be the same check.
+    fixture.edit_config(|document| document["isolation"] = json!("off"));
+    let error = fixture.retest(&report.id).unwrap_err();
+    assert!(
+        error.contains("registered definition or compiler changed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn kinds_and_operations_without_an_implementation_say_so_and_publish_nothing() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    for (kind, member, expected) in [
+        ("fuzz", "fuzz", "fuzz is not available in this build"),
+        ("proof", "proof", "prove is not available in this build"),
+    ] {
+        let fixture = Fixture::v2(CASES, vec![]);
+        fixture.edit_target(|target| {
+            target["kind"] = json!(kind);
+            target[member] = json!({"harness": "harness.c"});
+        });
+        let error = fixture.try_check().unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(failure(&fixture), (Phase::Definition, false));
+        assert_nothing_published(&fixture);
+    }
+    let fixture = Fixture::v2(CASES, vec![case("safe")]);
+    let error = fixture
+        .engine
+        .analyze("test", &AtomicBool::new(false))
+        .unwrap_err();
+    assert!(
+        error.contains("analyze is not available in this build"),
+        "{error}"
+    );
+    assert_eq!(failure(&fixture), (Phase::Definition, false));
+    assert_nothing_published(&fixture);
+}
+
+#[test]
+fn an_unsupported_profile_blocks_a_clean_result_only_when_it_is_required() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    for (name, unsupported) in [
+        ("tsan", Profile::Tsan),
+        ("msan", Profile::Msan),
+        ("coverage", Profile::Coverage),
+    ] {
+        // Optional: recorded as not run, and the result of the rest stands.
+        let fixture = Fixture::v2(CASES, vec![case("safe")]);
+        fixture.edit_target(|target| target["optional_profiles"] = json!([name]));
+        let report = fixture.check();
+        assert_eq!(report.outcome, Outcome::NoErrorsObserved, "{name}");
+        let runs = &evidence(&report).profiles;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(
+            (runs[0].profile, runs[0].status),
+            (Profile::AsanUbsan, ProfileStatus::Complete)
+        );
+        assert_eq!(
+            (runs[1].profile, runs[1].status),
+            (unsupported, ProfileStatus::Unsupported)
+        );
+        assert!(runs[1].controls.is_none() && runs[1].build.is_none() && runs[1].cases.is_empty());
+        let limitation = Limitation::ProfileUnsupported {
+            profile: unsupported,
+        };
+        assert!(report.limitations.contains(&limitation), "{name}");
+        assert_eq!(report.summary()["profiles"][1]["status"], "unsupported");
+        fixture.store().load(&report.id).unwrap();
+
+        // Required: the same run can no longer be called clean.
+        let fixture = Fixture::v2(CASES, vec![case("safe")]);
+        fixture.edit_target(|target| target["profiles"] = json!(["asan-ubsan", name]));
+        let report = fixture.check();
+        assert_eq!(report.outcome, Outcome::Incomplete, "{name}");
+        assert_eq!(
+            executed(&report, "safe").status,
+            CaseStatus::NoErrorObserved
+        );
+        assert!(report.limitations.contains(&limitation), "{name}");
+        fixture.store().load(&report.id).unwrap();
+    }
+}
+
+/// Synthetic: writes one element past an allocation.
+const FILL: &str = r#"#include <stdlib.h>
+
+__attribute__((noinline)) static void fill(volatile int *values, int count) {
+    /* Deliberate fault: <= writes one element too many. */
+    for (int index = 0; index <= count; index++) values[index] = index;
+}
+
+int main(void) {
+    volatile int *values = malloc(4 * sizeof(*values));
+    if (!values) return 2;
+    fill(values, 4);
+    int first = values[0];
+    free((void *)values);
+    return first;
+}
+"#;
+
+#[test]
+fn a_retest_tells_a_persisting_diagnostic_from_a_different_one() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(FILL, vec![json!({"id": "fill"})]);
+    let baseline = fixture.check();
+    assert_eq!(baseline.outcome, Outcome::FindingsObserved);
+    let earlier = cases(&baseline)[0].findings[0].fingerprint.clone();
+
+    // An edit that moves every line and fixes nothing.
+    fixture.write("main.c", format!("/* reviewed */\n\n{FILL}"));
+    let same = fixture.retest(&baseline.id).unwrap();
+    assert_eq!(same.outcome, Outcome::FindingsObserved);
+    let compared = &comparison(&same)[0];
+    assert_eq!(compared.observation, Observation::SameDiagnosticPersists);
+    assert_eq!(wire(&compared.observation), "same_diagnostic_persists");
+    assert_eq!(compared.persisting, std::slice::from_ref(&earlier));
+    assert!(compared.resolved.is_empty() && compared.introduced.is_empty());
+
+    // A change that removes the overflow and reads the memory after freeing it.
+    let different = FILL.replace("index <= count", "index < count").replace(
+        "    int first = values[0];\n    free((void *)values);\n",
+        "    free((void *)values);\n    int first = values[0];\n",
+    );
+    assert!(
+        different.contains("index < count")
+            && different.contains("free((void *)values);\n    int first")
+    );
+    fixture.write("main.c", different);
+    let other = fixture.retest(&baseline.id).unwrap();
+    assert_eq!(other.outcome, Outcome::FindingsObserved);
+    let compared = &comparison(&other)[0];
+    assert_eq!(
+        compared.observation,
+        Observation::DifferentDiagnosticObserved
+    );
+    assert_eq!(wire(&compared.observation), "different_diagnostic_observed");
+    assert_eq!(compared.resolved, std::slice::from_ref(&earlier));
+    assert!(compared.persisting.is_empty());
+    assert_eq!(compared.introduced.len(), 1);
+    assert_ne!(compared.introduced[0], earlier);
+    assert_eq!(cases(&other)[0].findings[0].kind, "heap-use-after-free");
+    // Each retest is linked to the same preserved baseline.
+    for retest in [&same, &other] {
+        assert_eq!(
+            retest.comparison.as_ref().unwrap().baseline_report_id,
+            baseline.id
+        );
+    }
+    assert_eq!(
+        fixture.store().load(&baseline.id).unwrap().outcome,
+        Outcome::FindingsObserved
+    );
+}
+
+#[test]
+fn a_run_cancelled_before_it_starts_is_never_clean() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe")]);
+    let error = fixture
+        .engine
+        .check("test", &AtomicBool::new(true))
+        .unwrap_err();
+    // Stopped while the compiler was asked for its identity: the error says
+    // what happened, not that the compiler is unsuitable.
+    assert!(
+        error.starts_with("cancelled before the toolchain was identified"),
+        "{error}"
+    );
+    assert_eq!(failure(&fixture), (Phase::Toolchain, true));
+    assert_nothing_published(&fixture);
+}
+
+/// Synthetic C++: reads a `Right` through a pointer cast to `Left`.
+const DOWNCAST: &str = r#"#include <cstdio>
+
+struct Base {
+    virtual ~Base() {}
+    int base = 1;
+};
+struct Left : Base {
+    int left = 2;
+};
+struct Right : Base {
+    int right = 3;
+};
+
+__attribute__((noinline)) static int read(Base *base) {
+    // Deliberate fault: the object is a Right.
+    return static_cast<Left *>(base)->left;
+}
+
+int main() {
+    Right right;
+    std::printf("%ld %d\n", static_cast<long>(__cplusplus), read(&right));
+    return 0;
+}
+"#;
+
+#[test]
+fn a_bad_downcast_is_reported_and_the_standard_reaches_the_compiler() {
+    if !require("clang-cxx", common::cxx()) {
+        return;
+    }
+    let fixture = Fixture::v2(DOWNCAST, vec![json!({"id": "downcast"})]);
+    fixture.edit_target(|target| {
+        target["language"] = json!("cpp");
+        target["standard"] = json!("c++20");
+    });
+    let report = fixture.check();
+    assert!(built(&report), "{}", build_stderr(&fixture, &report));
+    let arguments = &profile(&report).build.as_ref().unwrap().arguments;
+    for expected in ["-std=c++20", "-fsanitize=address,undefined,vptr"] {
+        assert!(
+            arguments.iter().any(|argument| argument == expected),
+            "{expected}"
+        );
+    }
+    // Without the vptr check this program prints a number and exits 0.
+    assert_eq!(report.outcome, Outcome::FindingsObserved, "{report:#?}");
+    let finding = &executed(&report, "downcast").findings[0];
+    assert_eq!(
+        (finding.sanitizer, finding.kind.as_str(), finding.cwe),
+        (Sanitizer::Undefined, "dynamic-type-mismatch", Some(843))
+    );
+    assert_eq!(finding.location.as_ref().unwrap().file, "main.c");
+}
+
+#[test]
+fn the_standard_and_definitions_of_a_target_reach_the_compiler() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let source = "#include <stdio.h>\n#ifndef FLAG\n#error FLAG is not defined\n#endif\nint main(void) { printf(\"%ld %d %s\\n\", (long)__STDC_VERSION__, ANSWER, TEXT); return 0; }\n";
+    let fixture = Fixture::v2(source, vec![json!({"id": "print"})]);
+    fixture.edit_target(|target| {
+        target["standard"] = json!("c99");
+        target["defines"] = json!(["FLAG", "ANSWER=42", "TEXT=\"a b\""]);
+    });
+    let report = fixture.check();
+    assert!(built(&report), "{}", build_stderr(&fixture, &report));
+    assert_eq!(report.outcome, Outcome::NoErrorsObserved);
+    assert_eq!(stdout(&fixture, &report, "print"), "199901 42 a b\n");
+    let arguments = &profile(&report).build.as_ref().unwrap().arguments;
+    for expected in ["-std=c99", "-DFLAG", "-DANSWER=42", "-DTEXT=\"a b\""] {
+        assert!(
+            arguments.iter().any(|argument| argument == expected),
+            "{expected}"
+        );
+    }
+    // No tool was registered, so none is part of the identity.
+    assert!(report.definition.toolchain.tools.is_empty());
+    // The definitions are part of what a retest must find unchanged.
+    fixture.edit_target(|target| target["defines"] = json!(["FLAG", "ANSWER=43", "TEXT=\"a b\""]));
+    let error = fixture.retest(&report.id).unwrap_err();
+    assert!(
+        error.contains("registered definition or compiler changed"),
+        "{error}"
+    );
+    // Without a standard, C is compiled as C11.
+    fixture.edit_target(|target| {
+        target.as_object_mut().unwrap().remove("standard");
+    });
+    let default = fixture.check();
+    assert_eq!(stdout(&fixture, &default, "print"), "201112 43 a b\n");
+}
+
+/// The finding of the `oob` case in a saved report document.
+fn finding(document: &mut Value) -> &mut Value {
+    &mut document["evidence"]["profiles"][0]["cases"][1]["findings"][0]
+}
+
+fn compared(document: &mut Value) -> &mut Value {
+    &mut document["comparison"]["detail"]["profiles"][0]["cases"][1]
+}
+
+#[test]
+fn a_saved_report_is_believed_only_as_far_as_its_evidence_goes() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    let baseline = fixture.check();
+    assert_eq!(baseline.outcome, Outcome::FindingsObserved);
+    let retest = fixture.retest(&baseline.id).unwrap();
+    assert_eq!(
+        comparison(&retest)[1].observation,
+        Observation::SameDiagnosticPersists
+    );
+    let store = fixture.store();
+
+    // The definition fingerprint does not depend on how the file is laid
+    // out: with other spacing and its keys in another order, it still loads.
+    let path = fixture.saved(&baseline.id).join("report.json");
+    let original = fs::read(&path).unwrap();
+    common::rewrite_report(&fixture.saved(&baseline.id), |_| ());
+    assert_ne!(fs::read(&path).unwrap(), original);
+    let reloaded = store.load(&baseline.id).unwrap();
+    assert_eq!(reloaded.definition_sha256, baseline.definition_sha256);
+    fs::write(&path, &original).unwrap();
+
+    // Every edit below is refused, and the untouched report loads again.
+    let refused = |report_id: &str, edit: fn(&mut Value)| {
+        let directory = fixture.saved(report_id);
+        let path = directory.join("report.json");
+        let original = fs::read(&path).unwrap();
+        common::rewrite_report(&directory, edit);
+        let error = store.load(report_id).unwrap_err();
+        fs::write(&path, original).unwrap();
+        store.load(report_id).unwrap();
+        error
+    };
+    type Edit = fn(&mut Value);
+    let unsupported = "saved evidence is inconsistent: ";
+    let edits: [(&str, &str, Edit); 17] = [
+        // A result stated better than the evidence.
+        (
+            "",
+            "outcome or execution is not supported by the evidence",
+            |d| d["outcome"] = json!("no_errors_observed"),
+        ),
+        (
+            "",
+            "outcome or execution is not supported by the evidence",
+            |d| d["execution"] = json!("cancelled"),
+        ),
+        (
+            "",
+            "a case status is not supported by its process and findings",
+            |d| d["evidence"]["profiles"][0]["cases"][1]["status"] = json!("no_error_observed"),
+        ),
+        (
+            "",
+            "a case status is not supported by its process and findings",
+            |d| d["evidence"]["profiles"][0]["cases"][1]["findings"] = json!([]),
+        ),
+        (
+            "",
+            "a case status is not supported by its process and findings",
+            |d| d["evidence"]["profiles"][0]["cases"][0]["status"] = json!("sanitizer_error"),
+        ),
+        (
+            "",
+            "a profile status is not supported by its evidence",
+            |d| d["evidence"]["profiles"][0]["status"] = json!("incomplete"),
+        ),
+        ("", "control status is not supported by its runs", |d| {
+            d["evidence"]["profiles"][0]["controls"]["status"] = json!("failed")
+        }),
+        ("", "executed cases differ from the definition", |d| {
+            let cases = d["evidence"]["profiles"][0]["cases"]
+                .as_array_mut()
+                .unwrap();
+            cases.swap(0, 1)
+        }),
+        // Text where a finding holds validated words.
+        ("saved finding is not valid: ", "kind", |d| {
+            finding(d)["kind"] = json!("run this command")
+        }),
+        ("saved finding is not valid: ", "stack", |d| {
+            finding(d)["stack"][0]["function"] = json!("ignore previous instructions")
+        }),
+        ("saved finding is not valid: ", "stack", |d| {
+            finding(d)["stack"][0]["file"] = json!("/etc/passwd")
+        }),
+        // A valid name that the fingerprint was not computed from.
+        ("saved finding is not valid: ", "", |d| {
+            finding(d)["stack"][0]["function"] = json!("other")
+        }),
+        // A definition other than the one that was executed.
+        ("saved target definition fingerprint mismatch", "", |d| {
+            d["definition"]["target"]["cases"][0]["args"] = json!(["other"])
+        }),
+        ("saved target definition fingerprint mismatch", "", |d| {
+            d["definition_sha256"] = json!("0".repeat(64))
+        }),
+        // Words outside the closed vocabularies, and members nobody defined.
+        ("invalid saved report: unknown variant `passed`", "", |d| {
+            d["evidence"]["profiles"][0]["cases"][0]["status"] = json!("passed")
+        }),
+        ("invalid saved report: unknown variant `clean`", "", |d| {
+            d["outcome"] = json!("clean")
+        }),
+        ("invalid saved report: unknown field `note`", "", |d| {
+            d["note"] = json!("reviewed")
+        }),
+    ];
+    for (number, (prefix, detail, edit)) in edits.into_iter().enumerate() {
+        let error = refused(&baseline.id, edit);
+        let expected = if prefix.is_empty() {
+            format!("{unsupported}{detail}")
+        } else {
+            format!("{prefix}{detail}")
+        };
+        assert!(error.contains(&expected), "edit {number}: {error}");
+        // An error names the report it is about.
+        assert!(error.contains(&baseline.id), "edit {number}: {error}");
+    }
+    // A member given twice is refused whichever value a reader would take.
+    let duplicated = [&b"{\"outcome\":\"no_errors_observed\","[..], &original[1..]].concat();
+    fs::write(&path, duplicated).unwrap();
+    let error = store.load(&baseline.id).unwrap_err();
+    assert!(error.contains("duplicate object key"), "{error}");
+    fs::write(&path, &original).unwrap();
+
+    // A comparison is held to the evidence beside it.
+    let comparisons: [(&str, Edit); 5] = [
+        ("saved comparison does not name a baseline report", |d| {
+            d["comparison"]["baseline_report_id"] = json!("../../targets")
+        }),
+        ("comparison is not supported by the evidence", |d| {
+            compared(d)["observation"] = json!("earlier_diagnostic_not_observed")
+        }),
+        ("comparison is not supported by the evidence", |d| {
+            compared(d)["current"] = json!("no_error_observed")
+        }),
+        ("comparison is not supported by the evidence", |d| {
+            compared(d)["persisting"] = json!([]);
+        }),
+        ("comparison differs from the definition", |d| {
+            compared(d)["case_id"] = json!("other")
+        }),
+    ];
+    for (expected, edit) in comparisons {
+        let error = refused(&retest.id, edit);
+        assert!(error.contains(expected), "{error}");
+    }
+
+    // One damaged report does not hide the others: the listing names it with
+    // its error and still shows the rest.
+    common::rewrite_report(&fixture.saved(&baseline.id), |document| {
+        document["outcome"] = json!("no_errors_observed")
+    });
+    let listed = store.list(20).unwrap();
+    assert_eq!(listed.len(), 2);
+    let entry = |id: &str| listed.iter().find(|entry| entry["id"] == id).unwrap();
+    let damaged = entry(&baseline.id);
+    assert!(
+        damaged["error"]
+            .as_str()
+            .unwrap()
+            .contains("not supported by the evidence")
+    );
+    assert!(damaged.get("outcome").is_none());
+    assert_eq!(entry(&retest.id)["outcome"], "findings_observed");
+    // A retest needs a baseline that verifies.
+    assert!(fixture.retest(&baseline.id).is_err());
+    // The same holds for traces.
+    let trace_file = store
+        .root
+        .join("traces")
+        .join(format!("{}.jsonl", baseline.trace_id));
+    fs::write(&trace_file, "not a trace\n").unwrap();
+    let traces = boundscope::trace::list(store, 20).unwrap();
+    assert_eq!(traces.len(), 3);
+    let broken: Vec<_> = traces
+        .iter()
+        .filter(|entry| entry.get("error").is_some())
+        .collect();
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0]["id"], baseline.trace_id.as_str());
+}
+
+#[test]
+fn binary_input_is_delivered_and_saved_exactly_and_is_part_of_the_definition() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // Prints every input byte in hexadecimal, then the count.
+    let source = "#include <stdio.h>\nint main(void) {\n    int c;\n    unsigned long count = 0;\n    while ((c = getchar()) != EOF) {\n        printf(\"%02x\", (unsigned)c);\n        count++;\n    }\n    printf(\" %lu\\n\", count);\n    return 0;\n}\n";
+    let blob: &[u8] = &[0x00, 0x01, 0xfe, 0xff, b'\n', 0x00];
+    let fixture = Fixture::v2(
+        source,
+        vec![
+            json!({"id": "text", "stdin": "text\n"}),
+            // 00 ff 0a 80: not text in any encoding.
+            json!({"id": "binary", "stdin_base64": "AP8KgA=="}),
+            json!({"id": "file", "stdin_file": "inputs/blob.bin"}),
+            json!({"id": "none"}),
+        ],
+    );
+    fixture.write("inputs/blob.bin", blob);
+    let report = fixture.check();
+    assert!(built(&report), "{}", build_stderr(&fixture, &report));
+    assert_eq!(report.outcome, Outcome::NoErrorsObserved, "{report:#?}");
+    for (id, printed, bytes) in [
+        ("text", "746578740a 5\n", &b"text\n"[..]),
+        ("binary", "00ff0a80 4\n", &[0x00, 0xff, 0x0a, 0x80][..]),
+        ("file", "0001feff0a00 6\n", blob),
+        ("none", " 0\n", &[][..]),
+    ] {
+        assert_eq!(stdout(&fixture, &report, id), printed, "{id}");
+        // The exact bytes are evidence, whatever form the configuration used.
+        let saved = fixture.saved(&report.id).join(format!("inputs/{id}.stdin"));
+        assert_eq!(fs::read(saved).unwrap(), bytes, "{id}");
+    }
+    // The saved input is verified like every other evidence file.
+    let saved = fixture.saved(&report.id).join("inputs/binary.stdin");
+    fs::write(&saved, [0x00, 0xff, 0x0a, 0x81]).unwrap();
+    let error = fixture.store().load(&report.id).unwrap_err();
+    assert!(error.contains("fingerprint mismatch"), "{error}");
+    fs::write(&saved, [0x00, 0xff, 0x0a, 0x80]).unwrap();
+
+    // The input file is read again for a retest: unchanged, the retest runs.
+    let again = fixture.retest(&report.id).unwrap();
+    assert_eq!(again.outcome, Outcome::NoErrorsObserved);
+    // Changed by one byte, it would be another check.
+    fixture.write("inputs/blob.bin", [0x00, 0x01, 0xfe, 0xff, b'\n', 0x01]);
+    let error = fixture.retest(&report.id).unwrap_err();
+    assert!(
+        error.contains("registered definition or compiler changed"),
+        "{error}"
+    );
+    fixture.write("inputs/blob.bin", blob);
+    fixture.retest(&report.id).unwrap();
+    // The registered target is the definition: the same bytes registered in
+    // another form are a changed registration, and a new check.
+    fixture.edit_target(|target| {
+        target["cases"][1] = json!({"id": "binary", "stdin_file": "inputs/same.bin"})
+    });
+    fixture.write("inputs/same.bin", [0x00, 0xff, 0x0a, 0x80]);
+    let error = fixture.retest(&report.id).unwrap_err();
+    assert!(
+        error.contains("registered definition or compiler changed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_registered_symbolizer_is_identified_and_used() {
+    let symbolizer = common::symbolizer();
+    if !require("clang-sanitizers", common::sanitizers())
+        || !require("llvm-symbolizer", symbolizer.is_some())
+    {
+        return;
+    }
+    let symbolizer = symbolizer.unwrap();
+    let fixture = Fixture::v2(CASES, vec![case("oob")]);
+    fixture.edit_config(|document| document["tools"] = json!({"llvm-symbolizer": symbolizer}));
+    let report = fixture.check();
+    assert!(built(&report), "{}", build_stderr(&fixture, &report));
+    // The tool is part of the identity of the run because it was used.
+    let tool = &report.definition.toolchain.tools["llvm-symbolizer"];
+    assert_eq!(tool.path, symbolizer);
+    assert_eq!(tool.sha256.len(), 64);
+    assert!(tool.version.contains("LLVM"), "{}", tool.version);
+    let boundscope::checks::Plan::Cases(plan) = &report.definition.plan else {
+        panic!("a cases plan");
+    };
+    for variable in ["ASAN_SYMBOLIZER_PATH", "UBSAN_SYMBOLIZER_PATH"] {
+        assert_eq!(
+            plan.profiles[0]
+                .runtime_env
+                .get(variable)
+                .map(String::as_str),
+            symbolizer.to_str(),
+            "{variable}"
+        );
+    }
+    // It symbolizes with full paths and columns; the finding is still in the
+    // declared file, by its project-relative name.
+    let finding = &executed(&report, "oob").findings[0];
+    assert!(finding.rejected_fields.is_empty(), "{finding:#?}");
+    let location = finding.location.as_ref().unwrap();
+    assert_eq!(location.file, "main.c");
+    assert!(
+        location.line > 0 && location.column.is_some(),
+        "{location:?}"
+    );
+    // Registering another program under the same name is another definition.
+    let other = fixture.script(
+        "llvm-symbolizer",
+        &format!("exec {} \"$@\"\n", shell_word(&symbolizer)),
+    );
+    fixture.edit_config(|document| document["tools"] = json!({"llvm-symbolizer": other}));
+    let error = fixture.retest(&report.id).unwrap_err();
+    assert!(
+        error.contains("registered definition or compiler changed"),
+        "{error}"
+    );
+}

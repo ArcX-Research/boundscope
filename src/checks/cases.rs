@@ -372,32 +372,66 @@ fn compare_case(
     let resolved = list(before.difference(&after).collect());
     let persisting = list(before.intersection(&after).collect());
     let introduced = list(after.difference(&before).collect());
-    let earlier = earlier.map(|case| case.status);
-    let current = current.map(|case| case.status);
-    use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
-    let observation = match (earlier, current) {
-        (Some(Diagnosed), Some(Quiet)) => Observation::EarlierDiagnosticNotObserved,
-        (Some(Quiet), Some(Quiet)) => Observation::NoDiagnosticInEitherExecution,
-        (Some(Quiet), Some(Diagnosed)) => Observation::NewDiagnosticObserved,
-        (Some(Diagnosed), Some(Diagnosed)) => {
-            if resolved.is_empty() && introduced.is_empty() {
-                Observation::SameDiagnosticPersists
-            } else if persisting.is_empty() {
-                Observation::DifferentDiagnosticObserved
-            } else {
-                Observation::DiagnosticPersistsAndSetChanged
-            }
-        }
-        _ => Observation::IncompleteEvidence,
-    };
-    CaseComparison {
+    let mut compared = CaseComparison {
         case_id: id.into(),
-        earlier,
-        current,
+        earlier: earlier.map(|case| case.status),
+        current: current.map(|case| case.status),
         resolved,
         persisting,
         introduced,
-        observation,
+        observation: Observation::IncompleteEvidence,
+    };
+    compared.observation = compared.conclusion();
+    compared
+}
+
+impl CaseComparison {
+    /// The observation the statuses and fingerprint sets support. One rule
+    /// for writing a comparison and for checking a saved one.
+    fn conclusion(&self) -> Observation {
+        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
+        match (self.earlier, self.current) {
+            (Some(Diagnosed), Some(Quiet)) => Observation::EarlierDiagnosticNotObserved,
+            (Some(Quiet), Some(Quiet)) => Observation::NoDiagnosticInEitherExecution,
+            (Some(Quiet), Some(Diagnosed)) => Observation::NewDiagnosticObserved,
+            (Some(Diagnosed), Some(Diagnosed)) => {
+                if self.resolved.is_empty() && self.introduced.is_empty() {
+                    Observation::SameDiagnosticPersists
+                } else if self.persisting.is_empty() {
+                    Observation::DifferentDiagnosticObserved
+                } else {
+                    Observation::DiagnosticPersistsAndSetChanged
+                }
+            }
+            _ => Observation::IncompleteEvidence,
+        }
+    }
+
+    /// Whether this comparison agrees with the case as this report executed
+    /// it. The baseline may be gone; the half that describes the current run
+    /// is checked against the evidence beside it, and the rest for coherence.
+    fn supported_by(&self, current: Option<&CaseResult>) -> bool {
+        let observed = fingerprints(current);
+        let stated: BTreeSet<&str> = self
+            .persisting
+            .iter()
+            .chain(&self.introduced)
+            .map(String::as_str)
+            .collect();
+        let earlier: BTreeSet<&str> = self
+            .resolved
+            .iter()
+            .chain(&self.persisting)
+            .map(String::as_str)
+            .collect();
+        self.current == current.map(|case| case.status)
+            && stated == observed
+            // No fingerprint is listed twice, in one list or across two.
+            && stated.len() == self.persisting.len() + self.introduced.len()
+            && earlier.len() == self.resolved.len() + self.persisting.len()
+            && !self.resolved.iter().any(|print| observed.contains(print.as_str()))
+            && (self.earlier.is_some() || earlier.is_empty())
+            && self.observation == self.conclusion()
     }
 }
 
@@ -454,11 +488,6 @@ fn limitations(evidence: &Evidence) -> Vec<Limitation> {
     // No profile of this build reports leaks: asan-ubsan runs with
     // detect_leaks=0, because leak checking is not available on every platform.
     let mut limitations = vec![Limitation::DeclaredInputsOnly, Limitation::LeaksNotChecked];
-    // Every profile that runs anything uses the report channel, and this
-    // build has no isolation backend to keep a program away from it.
-    if evidence.profiles.iter().any(|run| run.controls.is_some()) {
-        limitations.push(Limitation::ReportChannelNotIsolated);
-    }
     if !ran(Profile::Tsan) {
         limitations.push(Limitation::DataRacesNotChecked);
     }
@@ -475,6 +504,11 @@ fn limitations(evidence: &Evidence) -> Vec<Limitation> {
                 Limitation::ControlsAreSpotChecks { profile }
             }
         });
+    }
+    // Every profile that runs anything uses the report channel, and this
+    // build has no isolation backend to keep a program away from it.
+    if evidence.profiles.iter().any(|run| run.controls.is_some()) {
+        limitations.push(Limitation::ReportChannelNotIsolated);
     }
     limitations
 }
@@ -766,26 +800,36 @@ impl Evidence {
                 let ComparisonDetail::Cases(detail) = &comparison.detail else {
                     return mismatch("comparison of another kind");
                 };
-                let known = |id: &str| target.cases.iter().any(|case| case.id == id);
-                if detail.profiles.len() != self.profiles.len()
-                    || detail
-                        .profiles
-                        .iter()
-                        .zip(&self.profiles)
-                        .any(|(compared, run)| {
-                            compared.profile != run.profile
-                                || compared.cases.iter().any(|case| {
-                                    !known(&case.case_id)
-                                        || case
-                                            .resolved
-                                            .iter()
-                                            .chain(&case.persisting)
-                                            .chain(&case.introduced)
-                                            .any(|print| !diagnostics::valid_fingerprint(print))
-                                })
-                        })
-                {
+                if detail.profiles.len() != self.profiles.len() {
                     return mismatch("comparison differs from the definition");
+                }
+                for (compared, run) in detail.profiles.iter().zip(&self.profiles) {
+                    // Every case of the definition in order, or none when
+                    // nothing ran under the profile in either execution.
+                    let listed = compared.cases.iter().map(|case| &case.case_id);
+                    if compared.profile != run.profile
+                        || !(listed.eq(target.cases.iter().map(|case| &case.id))
+                            || (compared.cases.is_empty() && run.controls.is_none()))
+                        || compared
+                            .cases
+                            .iter()
+                            .flat_map(|case| {
+                                case.resolved
+                                    .iter()
+                                    .chain(&case.persisting)
+                                    .chain(&case.introduced)
+                            })
+                            .any(|print| !diagnostics::valid_fingerprint(print))
+                    {
+                        return mismatch("comparison differs from the definition");
+                    }
+                    if !compared
+                        .cases
+                        .iter()
+                        .all(|case| case.supported_by(executed(Some(run), &case.case_id)))
+                    {
+                        return mismatch("comparison is not supported by the evidence");
+                    }
                 }
                 Ok(())
             }
@@ -1242,11 +1286,11 @@ mod tests {
             Observation::DiagnosticPersistsAndSetChanged
         );
         assert_eq!(
-            (partly.resolved, partly.persisting, partly.introduced),
+            (&partly.resolved, &partly.persisting, &partly.introduced),
             (
-                vec!["aa".to_string()],
-                vec!["bb".to_string()],
-                vec!["cc".to_string()]
+                &vec!["aa".to_string()],
+                &vec!["bb".to_string()],
+                &vec!["cc".to_string()]
             )
         );
         let fixed = observe(
@@ -1280,7 +1324,30 @@ mod tests {
             let compared = observe(earlier, current);
             assert_eq!(compared.observation, Observation::IncompleteEvidence);
         }
+        // A saved comparison is held to the case as its own report ran it.
+        let now = case("c", Diagnosed, &["bb", "cc"]);
+        assert!(partly.supported_by(Some(&now)));
+        type Edit = fn(&mut CaseComparison);
+        let edits: [Edit; 8] = [
+            // The claim that matters most: "the earlier diagnostic is gone".
+            |c| c.observation = Observation::EarlierDiagnosticNotObserved,
+            |c| c.current = Some(Quiet),
+            |c| c.introduced.clear(),
+            |c| c.persisting.push("dd".into()),
+            |c| c.introduced.push("bb".into()),
+            |c| c.resolved.push("cc".into()),
+            |c| c.resolved.push("aa".into()),
+            |c| c.earlier = None,
+        ];
+        for (number, edit) in edits.iter().enumerate() {
+            let mut edited = partly.clone();
+            edit(&mut edited);
+            assert!(!edited.supported_by(Some(&now)), "edit {number}");
+        }
+        assert!(!partly.supported_by(None));
+        assert!(!partly.supported_by(Some(&case("c", Diagnosed, &["bb"]))));
         let missing = observe(Some(case("c", Diagnosed, &["aa"])), None);
+        assert!(missing.supported_by(None));
         assert_eq!((missing.earlier, missing.current), (Some(Diagnosed), None));
         let wire = serde_json::to_value(&missing).unwrap();
         assert_eq!(wire["current"], Value::Null);

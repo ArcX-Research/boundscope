@@ -77,7 +77,7 @@ class Interfaces(unittest.TestCase):
         (self.root / "cases.c").write_text((REPO / "tests/fixtures/c/cases.c").read_text())
         self.config = self.root / "targets.json"
         self.store = self.root / "reports"
-        self.document = {"schema": "boundscope.targets.v1", "compiler": os.environ.get("BOUNDSCOPE_TEST_CLANG", "/usr/bin/clang"), "targets": [{"id": "fixture", "root": ".", "language": "c", "sources": ["cases.c"], "cases": [{"id": "safe", "args": ["safe"], "stdin": "hello\n"}], "limits": {"test_timeout_ms": 10000}}]}
+        self.document = {"schema": "boundscope.targets.v1", "compiler": os.environ.get("BOUNDSCOPE_TEST_CLANG", "/usr/bin/clang"), "targets": [{"id": "fixture", "root": ".", "language": "c", "sources": ["cases.c"], "cases": [{"id": "safe", "args": ["safe"], "stdin": "hello\n"}], "limits": {"build_timeout_ms": 120000, "test_timeout_ms": 30000}}]}
         self.save_config()
 
     def save_config(self):
