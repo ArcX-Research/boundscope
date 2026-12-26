@@ -1006,18 +1006,29 @@ mod tests {
 
     #[test]
     fn a_dead_supervisor_leaves_a_lock_that_reads_as_not_live() {
-        // The kernel drops a flock when its last descriptor closes, which is
-        // what happens when the supervising process dies.
+        // Keep the lock in a separate process. In a multithreaded test
+        // runner a concurrent fork can otherwise inherit a copy before
+        // exec, keeping the simulated supervisor's lock alive briefly.
+        const CHILD_STORE: &str = "BOUNDSCOPE_TEST_DEAD_SUPERVISOR_STORE";
+        if let Some(path) = std::env::var_os(CHILD_STORE) {
+            let store = Store::open(Path::new(&path)).unwrap();
+            let _lock = RunLock::acquire(&store, ID).unwrap();
+            assert!(RunLock::is_live(&store, ID).unwrap());
+            // Leave the directory entry behind, without running Drop.
+            std::process::exit(0);
+        }
         let scratch = tempfile::tempdir().unwrap();
         let store = Store::create(&scratch.path().join("store")).unwrap();
-        let lock = RunLock::acquire(&store, ID).unwrap();
         let path = store.root.join("locks").join(format!("{ID}.lock"));
-        // Leak the guard so that its Drop does not remove the name, then close
-        // the descriptor as process exit would.
-        let lock = std::mem::ManuallyDrop::new(lock);
-        assert!(RunLock::is_live(&store, ID).unwrap());
-        // The descriptor is owned by the leaked guard and closed exactly once.
-        unsafe { libc::close(lock._file.as_raw_fd()) };
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "report::tests::a_dead_supervisor_leaves_a_lock_that_reads_as_not_live",
+            ])
+            .env(CHILD_STORE, &store.root)
+            .status()
+            .unwrap();
+        assert!(status.success());
         assert!(path.exists());
         assert!(!RunLock::is_live(&store, ID).unwrap());
     }

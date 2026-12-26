@@ -128,8 +128,9 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
         (Sanitizer::Address, "heap-buffer-overflow", Some(122))
     );
     assert!(finding.rejected_fields.is_empty(), "{finding:#?}");
-    // The call in `main` has no line of its own at -O1; every symbolizer
-    // then prints the file alone, and the frame is still `main` in `main.c`.
+    // When the call in main has no line at -O1, atos can give only
+    // a basename. That is insufficient evidence to claim a project frame.
+    // A full snapshot path or an in-range line still resolves to main.c.
     let frames: Vec<_> = finding.stack[..2]
         .iter()
         .map(|frame| {
@@ -141,17 +142,27 @@ fn findings_come_from_the_report_channel_and_never_from_what_a_program_prints() 
         })
         .collect();
     assert_eq!(
-        frames,
-        [
-            (Some("store"), Some("main.c"), FrameScope::Project),
-            (Some("main"), Some("main.c"), FrameScope::Project)
-        ]
+        frames[0],
+        (Some("store"), Some("main.c"), FrameScope::Project)
     );
+    let log = sanitizer_log(&fixture, &report, "heap");
+    let caller = log
+        .lines()
+        .find(|line| line.trim_start().starts_with("#1 "))
+        .unwrap();
+    if caller.trim_end().ends_with(" main.c") || caller.trim_end().ends_with(" main.c:0") {
+        assert_eq!(frames[1], (Some("main"), None, FrameScope::OutsideProject));
+    } else {
+        assert_eq!(
+            frames[1],
+            (Some("main"), Some("main.c"), FrameScope::Project),
+            "{caller}"
+        );
+    }
     assert_eq!(
         finding.location.as_ref().unwrap().function.as_deref(),
         Some("store")
     );
-    let log = sanitizer_log(&fixture, &report, "heap");
     assert!(
         log.contains("ERROR: AddressSanitizer: heap-buffer-overflow"),
         "{log}"
