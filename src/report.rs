@@ -65,6 +65,9 @@ pub struct Definition {
     pub format: String,
     pub operation: OperationKind,
     pub target: Target,
+    /// One snapshot digest per protected path, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_sha256: Vec<String>,
     pub toolchain: Toolchain,
     pub plan: Plan,
     pub isolation: Policy,
@@ -141,6 +144,15 @@ impl Report {
     /// The compact form returned to agents; `get_report` has the full record.
     pub fn summary(&self) -> Value {
         let mut summary = self.evidence.summarize(self);
+        let protection = if self.definition.target.protected.is_empty() {
+            "none_declared"
+        } else {
+            match &self.comparison {
+                None => "recorded",
+                Some(comparison) if comparison.baseline == Some(Baseline::Verified) => "unchanged",
+                Some(_) => "unverified",
+            }
+        };
         for (key, value) in [
             ("schema", json!(self.schema)),
             ("id", json!(self.id)),
@@ -151,6 +163,7 @@ impl Report {
             ("outcome", json!(self.outcome)),
             ("execution", json!(self.execution)),
             ("comparison", json!(self.comparison)),
+            ("protected_files", json!(protection)),
             ("limitations", json!(self.limitations)),
         ] {
             summary.insert(key.into(), value);
@@ -780,6 +793,23 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
         || !listed.iter().all(|path| expected.contains(*path))
     {
         return Err("saved snapshot file list mismatch".into());
+    }
+    // The linked baseline check compares definition digests. Bind these
+    // protected digests to the manifest even for a standalone report.
+    let protected = &definition.target.protected;
+    if protected.len() != definition.protected_sha256.len()
+        || protected
+            .iter()
+            .zip(&definition.protected_sha256)
+            .any(|(path, expected)| {
+                let relative = Path::new("project").join(path);
+                !report
+                    .files
+                    .iter()
+                    .any(|file| file.path == relative && file.sha256 == *expected)
+            })
+    {
+        return Err("protected snapshot differs from the saved definition".into());
     }
     verify_directory(dir, &report.files, &definition.target.include_dirs, true)?;
     // Index the validated stream records by digest so the header check runs

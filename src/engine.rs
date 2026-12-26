@@ -24,6 +24,7 @@ use crate::{
     trace::{Operation, Phase, Trace},
 };
 use std::{
+    collections::BTreeMap,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -252,7 +253,26 @@ impl Engine {
         trace.phase(Phase::Definition, None)?;
         let project = Directory::open(&target.root)?;
         let prepared = checks::prepare(operation, &target, &catalog, &project)?;
+        // Keep the bytes used to bind the definition, so the build
+        // consumes that same snapshot even if the project changes.
+        let mut protected = BTreeMap::new();
+        let mut protected_sha256 = Vec::new();
+        let mut source_bytes = 0usize;
+        let mut read_source = |relative: &Path| -> Result<Vec<u8>> {
+            let bytes = project.read(relative, FILE_BYTES)?;
+            source_bytes += bytes.len();
+            if source_bytes > TOTAL_SOURCE_BYTES {
+                return Err("declared source exceeds 16 MiB combined limit".into());
+            }
+            Ok(bytes)
+        };
+        for relative in &target.protected {
+            let bytes = read_source(relative)?;
+            protected_sha256.push(crate::digest(&bytes));
+            protected.insert(relative.clone(), bytes);
+        }
         let definition = Definition {
+            protected_sha256,
             format: DEFINITION_FORMAT.into(),
             operation,
             target,
@@ -273,14 +293,12 @@ impl Engine {
         let target = &definition.target;
         let mut staging = Staging::create(&self.store)?;
         trace.phase(Phase::Snapshot, None)?;
-        let mut source_bytes = 0usize;
-        let mut source_lines = std::collections::BTreeMap::new();
+        let mut source_lines = BTreeMap::new();
         for relative in target.sources.iter().chain(&target.headers) {
-            let bytes = project.read(relative, FILE_BYTES)?;
-            source_bytes += bytes.len();
-            if source_bytes > TOTAL_SOURCE_BYTES {
-                return Err("declared source exceeds 16 MiB combined limit".into());
-            }
+            let bytes = match protected.remove(relative) {
+                Some(bytes) => bytes,
+                None => read_source(relative)?,
+            };
             source_lines.insert(relative.clone(), crate::diagnostics::line_count(&bytes));
             staging.capture(&Path::new("project").join(relative), &bytes)?;
         }
