@@ -766,8 +766,8 @@ quotation mark: the sanitizer runtimes could not be given such a path safely.
 
 ## Exercise a scripted AI agent workflow
 
-Build the debug binaries, then run the evaluation in a Python environment
-with the official client installed.
+Build the debug binaries, then use Python 3.11 or newer for the pinned
+official MCP client and test dependencies.
 
 ```sh
 python3 -m pip install -r tests/python/requirements.txt
@@ -826,6 +826,15 @@ then reads the trace and a binary stream in pages. CI runs this test on Linux.
 
 Start with [the engine](src/engine.rs), [process handling](src/process.rs), or
 [tracing](src/trace.rs) to understand the implementation.
-The [CI workflow](.github/workflows/ci.yml) lists the full checks.
+The [manual CI workflow](.github/workflows/ci.yml) runs Ubuntu and macOS 15.
+It uses Apple Silicon by default. To run the same macOS checks on Intel,
+choose `x86_64` in the workflow or use the GitHub CLI with your branch name.
+
+```sh
+gh workflow run ci.yml --ref BRANCH -f mac_arch=x86_64
+```
+
+Expect one Linux job, one macOS job and a dependency audit. Check the results
+for the selected commit before merging.
 
 [MIT license](LICENSE)
