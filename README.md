@@ -368,9 +368,9 @@ reported and its correct run must stay quiet. If not, the profile is
 
 | Case `status` | Meaning |
 | --- | --- |
-| `no_error_observed` | Exit code 0, no sanitizer report, and no sanitizer report in what the case printed. |
+| `no_error_observed` | Exit code 0, no sanitizer report in the channel or printed output, and any declared standard output digest matched. |
 | `sanitizer_error` | A sanitizer reported. `reported_by` is `process`, `descendant` (a process the case started; the case itself may have exited 0) or `process_and_descendant`. |
-| `execution_failed` | The case ended by itself without a usable observation. `reason`: `nonzero_exit`, `signal`, `sanitizer_exit_without_report` (exit code 97 and no report), `unparsed_report`, `report_outside_channel` (the case printed the header of a sanitizer report; see [Important limits](#important-limits)). |
+| `execution_failed` | The `reason` is `nonzero_exit`, `signal`, `sanitizer_exit_without_report` (exit code 97 and no report), `unparsed_report`, [`stdout_mismatch`](#check-expected-output), or `report_outside_channel` (the case printed the header of a sanitizer report, as described in [Important limits](#important-limits)). |
 | `sanitizer_log_incomplete` | The sanitizer reports could not be read within their limits. `reason`: `too_many_reports` (more than 16), `report_too_large`, `report_unreadable`, `unexpected_log_entry`. |
 | `timed_out`, `output_limit`, `descendants_terminated`, `descendants_escaped`, `output_incomplete`, `cancelled`, `supervisor_error` | The supervisor stopped the process, or could not observe all of it. |
 
@@ -449,8 +449,8 @@ tools require a new check.
 
 The examples use the schema `boundscope.targets.v2`; files written for
 `boundscope.targets.v1` still load and mean what they meant. Schema v2 adds
-optional settings. This target compiles as C17 with two definitions and feeds
-one case four bytes that are not text:
+optional settings. This target compiles as C17 with two definitions, checks
+the output of the first case and gives the second case four binary bytes.
 
 ```json
 {
@@ -465,7 +465,10 @@ one case four bytes that are not text:
       "defines": ["NDEBUG", "LIMIT=4"],
       "sources": ["c/buffer.c"],
       "cases": [
-        {"id": "within-bounds", "args": ["3"]},
+        {
+          "id": "within-bounds", "args": ["3"],
+          "expect": {"stdout_sha256": "5e11d5cef0cec472a7f5e3cadb4bde1200ea998f7397f69fbe1748f8c5960f45"}
+        },
         {"id": "boundary", "args": ["4"], "stdin_base64": "AP8KgA=="}
       ]
     }
@@ -483,6 +486,7 @@ cases to run without a diagnostic.
 | `standard` | target | `c99`, `c11`, `c17`, `c23`; `c++14`, `c++17`, `c++20`, `c++23` |
 | `defines` | target | Up to 32 of `NAME` or `NAME=value` |
 | `protected` | target | Unique paths spelled exactly as in `sources` or `headers`. The registered order and file digests are part of the definition. |
+| `expect` | case | An object containing only `stdout_sha256`, a SHA-256 digest of the exact expected output bytes in 64 lowercase hexadecimal characters. Omit `expect` to skip this check. |
 | `stdin`, `stdin_base64`, `stdin_file` | case | Use one input per case. Text accepts 64 KiB. Base64 and files below `root` accept up to 1 MiB decoded. All inputs together can use 16 MiB per target. The entire configuration, including encoded text, must fit in 1 MiB. |
 | `profiles`, `optional_profiles` | target | `asan-ubsan` is the default and the only profile this version runs. `tsan`, `msan` and `coverage` are accepted names: required, they make the result `incomplete`; optional, they are recorded as `unsupported`. |
 | `tools` | top level | `{"llvm-symbolizer": "/absolute/path"}` symbolizes reports with that program and records its SHA-256. |
@@ -499,6 +503,23 @@ Make/CMake integration, fuzzing, static analysis, leak checks, and thread
 checks are on the [roadmap](ROADMAP.md). The target kinds `fuzz` and `proof`
 and the `analyze` command are reserved for them and answer
 `not available in this build`.
+
+### Check expected output
+
+Use a known correct result for deterministic cases. The digest above covers
+`case finished` followed by one newline. Compute it with Python.
+
+```sh
+python3 -c 'import hashlib; print(hashlib.sha256(b"case finished\n").hexdigest())'
+```
+
+Every byte on standard output counts, including whitespace and binary data.
+Standard error is separate. A quiet exit 0 with different output becomes
+`execution_failed` with reason `stdout_mismatch`. Its comparison says
+`incomplete_evidence`. A finding, failed process or truncated capture keeps
+its own status regardless of the digest. Adding, removing or changing the
+expectation requires a new check. The saved report binds the expectation
+to the definition and checks it against the captured stream on read.
 
 ### Keep the test harness unchanged
 
@@ -585,7 +606,7 @@ protocol. Use a fresh connection to switch.
 
 | Tool | Result |
 | --- | --- |
-| `list_targets` | Registered names, case IDs, argument counts, input kinds, profiles, limits and `protected_count`. Review the configuration locally for arguments, paths and input bytes. |
+| `list_targets` | Registered names, case IDs, argument counts, input kinds, `expects_stdout` for each case, profiles, limits and `protected_count`. Review the configuration locally for arguments, paths and input bytes. |
 | `run_checks`, `retest`, `get_report` | A summary under 8,000 UTF-8 bytes. Only `outcome_class: clean` with `execution: complete` is a quiet observation. Check for `findings` even when execution is incomplete. |
 | `list_reports`, `list_traces` | Up to 100 recent entries, with a separate error for unreadable entries. |
 | `get_trace` | Typed process facts and progress. Pass `next_offset` back as `offset` for later events. The same paging rule applies to `list_targets`. |

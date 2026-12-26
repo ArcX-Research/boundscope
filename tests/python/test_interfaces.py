@@ -1,5 +1,6 @@
 """CLI and raw stdio lifecycle regressions; requires only the Python standard library."""
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -170,6 +171,42 @@ class Interfaces(unittest.TestCase):
         self.assertEqual(len(json.loads(self.cli("list-reports").stdout)["reports"]), reports)
         version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
         self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
+
+    def test_expected_output_presence_and_failure_are_visible_without_printed_bytes(self):
+        self.document["schema"] = "boundscope.targets.v2"
+        cases = self.document["targets"][0]["cases"]
+        expected = sha256(b"received: hello\n").hexdigest()
+        cases[0]["expect"] = {"stdout_sha256": expected}
+        cases.append({"id": "unchecked", "args": ["safe"], "stdin": "hello\n"})
+        self.save_config()
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        original = json.loads(checked.stdout)
+        session = self.session()
+        session.initialize()
+        session.send("tools/call", {"name": "list_targets", "arguments": {}}, 2)
+        listed = session.receive(2)["result"]["structuredContent"]["targets"][0]
+        self.assertEqual([case["expects_stdout"] for case in listed["cases"]], [True, False])
+        self.assertNotIn(expected, json.dumps(listed))
+
+        marker = "PRIVATE_STDOUT_CANARY"
+        (self.root / "cases.c").write_text(
+            '#include <stdio.h>\nint main(void) { puts("' + marker + '"); return 0; }\n'
+        )
+        session.send("tools/call", {"name": "retest", "arguments": {"report_id": original["id"]}}, 3)
+        retested = session.receive(3, timeout=60)["result"]
+        self.assertFalse(retested.get("isError"), retested)
+        self.assertNotIn(marker, json.dumps(retested))
+        summary = retested["structuredContent"]
+        self.assertEqual((summary["outcome_class"], summary["execution"]), ("incomplete", "incomplete"))
+        failed, unchecked = summary["profiles"][0]["cases"]
+        self.assertEqual((failed["status"], failed["reason"]), ("execution_failed", "stdout_mismatch"))
+        self.assertEqual(unchecked["status"], "no_error_observed")
+        self.assertEqual(summary["comparison"]["detail"]["profiles"][0]["cases"][0]["observation"],
+                         "incomplete_evidence")
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        self.assertEqual(json.loads(checked.stdout)["profiles"][0]["cases"][0]["reason"], "stdout_mismatch")
 
     def test_cli_and_mcp_agree_on_protected_source_status(self):
         session = self.session()
