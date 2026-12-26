@@ -114,6 +114,14 @@ class Interfaces(unittest.TestCase):
         missing = self.cli("check", "unregistered")
         self.assertEqual(missing.returncode, 2)
         self.assertIn("unknown registered target", missing.stderr)
+        # A reserved operation says that it does not exist yet, and saves nothing.
+        reports = len(json.loads(self.cli("list-reports").stdout)["reports"])
+        reserved = self.cli("analyze", "fixture")
+        self.assertEqual((reserved.returncode, reserved.stdout), (2, ""))
+        self.assertIn("analyze is not available in this build", reserved.stderr)
+        self.assertEqual(len(json.loads(self.cli("list-reports").stdout)["reports"]), reports)
+        version = subprocess.run([str(CLI), "--version"], text=True, capture_output=True, timeout=60)
+        self.assertEqual(version.stdout.strip(), "boundscope 0.2.0")
 
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):

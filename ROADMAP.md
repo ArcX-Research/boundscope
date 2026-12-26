@@ -11,38 +11,65 @@
 - [x] Harden local file and protocol boundaries. Give agents and engineers bounded
   execution traces for saved runs and failures before report creation, without
   copying sensitive test payloads into the trace.
+- [x] Verify the instruments in every run. Before a profile's cases, build a
+  built-in control with the profile's flags and run it in the profile's
+  environment. A profile whose control fails never supports a clean result.
+- [x] Take findings only from a private sanitizer report channel, pinned in the
+  environment against overrides compiled into the program. Save findings as
+  checked codes and names with a fingerprint and a candidate CWE. Keep what
+  programs print in stream files outside the report.
+- [x] Identify the compiler by the driver it runs. Publish nothing if the
+  compiler, a registered tool, a snapshot or a built program changed during
+  the run.
+- [x] Version the formats. Targets v2 adds language standards, definitions,
+  binary inputs, profiles, tools and an isolation policy. Report v2 carries a
+  definition fingerprint over canonical JSON and is checked against its own
+  evidence when read. Reports and traces of version 1 stay readable; a v1
+  baseline needs a new check before a retest.
 
-Locally verified on macOS arm64 (Apple Clang 21) and Linux arm64 (Clang 18).
-CLI, raw MCP, and the official MCP client cover execution, traces, cancellation,
-and linked retests. C++ builds use Clang's C++ driver mode so sanitizer runtimes
-are linked correctly. Hosted CI verification remains pending.
+Locally verified on macOS arm64 (Apple Clang 21 and Homebrew LLVM 23) and Linux
+arm64 (Clang 18). CLI, raw MCP, and the official MCP client cover execution,
+traces, cancellation, and linked retests. C++ builds use Clang's C++ driver mode
+so sanitizer runtimes are linked correctly. Hosted CI verification remains
+pending.
 
 ## 2. Existing project builds
 
 - [ ] Let a maintainer register a reviewed Make/CMake build recipe and test entry
   point. Record instrumentation and dependency provenance; reject unverifiable
   sanitizer coverage instead of implying a fully instrumented build.
-- [ ] Import binary regression inputs without requiring UTF-8 text. Preserve exact
-  bytes and offer a reproducible case export.
+- [x] Register binary inputs without requiring UTF-8 text, as base64 or as a
+  file, and preserve the exact bytes.
+- [ ] Offer a reproducible case export.
 
 ## 3. Static analysis
 
 - [ ] Run a registered Clang Static Analyzer configuration using a compilation
   database. Save analyzer version, warnings, and source locations. Distinguish
-  static warnings from errors reproduced by a test.
+  static warnings from errors reproduced by a test. The `analyze` command and
+  its place in reports are reserved; the command answers that it is not
+  available.
 
 ## 4. Fuzzing and reproductions
 
 - [ ] Register a libFuzzer harness, initial corpus, and time/memory budgets. Save
-  crashing inputs and rerun them as deterministic sanitizer cases.
+  crashing inputs and rerun them as deterministic sanitizer cases. The target
+  kind `fuzz` is reserved and answers that it is not available.
 - [ ] Minimize a reproducing input while preserving the observed diagnostic;
   retain the original and minimized inputs for review.
+- [ ] Check a registered harness within stated bounds with a model checker and
+  save a counterexample as a case. The target kind `proof` is reserved.
 
 ## 5. Broader checks and team use
 
-- [ ] Add explicit platform capabilities for leak and thread checking. Show
-  unsupported combinations separately from clean results.
+- [ ] Add explicit platform capabilities for leak and thread checking. The
+  profiles `tsan`, `msan` and `coverage` are named and cannot run yet: a result
+  shows them as unsupported, separately from clean, and a required one makes
+  the result incomplete.
 - [ ] Produce a compact review/export artifact containing input provenance,
   diagnostics, source references, and linked retest results.
 - [ ] Add a supported isolation backend for running less trusted test programs.
   Verify filesystem, network, process, and resource restrictions independently.
+  The policy exists: `required` refuses to run without a backend, and `auto`
+  records that none was used. A backend must also keep a program away from the
+  sanitizer report channel.
