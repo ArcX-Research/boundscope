@@ -1,5 +1,6 @@
 //! Offline checks and exports share the store reader. No compiler, executable,
 //! or source path in the saved definition is consulted.
+pub mod attest;
 mod sarif;
 
 use crate::{

@@ -37,6 +37,25 @@ enum Action {
     ListTargets,
     /// Verify the registered instrumentation with built-in controls only.
     Doctor,
+    /// Create a private directory containing a new Ed25519 key pair.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign a checked v2 report and its manifest as an in-toto statement.
+    Attest {
+        report_id: String,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Match checked evidence to a statement signed by an independently trusted key.
+    VerifyAttestation {
+        report_id: String,
+        #[arg(long)]
+        envelope: PathBuf,
+        #[arg(long)]
+        public_key: PathBuf,
+    },
     /// Compile and run a trusted registered target under its sanitizer profiles.
     Check {
         target: String,
@@ -247,6 +266,24 @@ fn execute(args: Args, cancel: &AtomicBool) -> Result<(Printed, i32)> {
             let view = Engine::new(args.config, args.store)?.capabilities(cancel)?;
             (json(&view)?, if view.verified() { 0 } else { 2 })
         }
+        Action::Keygen { out } => (export::attest::keygen(&out)?, 0),
+        Action::Attest { report_id, key } => (
+            export::attest::sign(&Store::open(&args.store)?, &report_id, &key)?,
+            0,
+        ),
+        Action::VerifyAttestation {
+            report_id,
+            envelope,
+            public_key,
+        } => (
+            export::attest::verify(
+                &Store::open(&args.store)?,
+                &report_id,
+                &envelope,
+                &public_key,
+            )?,
+            0,
+        ),
         Action::ListTargets => (engine::describe_targets(&args.config)?, 0),
         Action::Trace { trace_id } => (
             json(&trace::load(&Store::open(&args.store)?, &trace_id)?)?,

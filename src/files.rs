@@ -79,6 +79,19 @@ impl Directory {
         Ok(file)
     }
 
+    /// Flush changes to directory entries, including exclusive publication.
+    pub(crate) fn sync(&self) -> Result<()> {
+        self.0
+            .sync_all()
+            .map_err(|_| "directory sync failed".into())
+    }
+
+    /// Allow a caller checking file ownership or mode to inspect and read
+    /// the same descriptor without opening the path again.
+    pub(crate) fn open_file(&self, path: &Path) -> Result<File> {
+        self.open_relative(path, false)
+    }
+
     pub fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         read_file(self.open_relative(path, false)?, limit)
     }

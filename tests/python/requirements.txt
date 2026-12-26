@@ -2,3 +2,5 @@
 mcp==2.4.1
 # SARIF export tests validate against the checked-in OASIS schema.
 jsonschema==4.26.0
+# Independently verify the CLI's DSSE signatures with Ed25519.
+cryptography==51.0.1

@@ -61,4 +61,5 @@ jobs:
         if: runner.os == 'Linux'
         run: python tests/python/test_mcp_scale.py
       - run: python tests/python/test_evidence.py
+      - run: python tests/python/test_attest.py
       - run: cargo build --locked --release
