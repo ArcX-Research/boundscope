@@ -196,12 +196,30 @@ lines move, so a retest can tell one defect from another:
 | Retest `observation` | Meaning |
 | --- | --- |
 | `earlier_diagnostic_not_observed` | The case reported before and finished without a report now. |
-| `same_diagnostic_persists` | Exactly the earlier findings were reported again. |
-| `different_diagnostic_observed` | None of the earlier findings was reported; another one was. |
-| `diagnostic_persists_and_set_changed` | An earlier finding was reported again, and the set changed. |
+| `same_diagnostic_persists` | Exactly the earlier fingerprints were reported again. |
+| `different_diagnostic_observed` | None of the earlier fingerprints was reported; another one was. |
+| `diagnostic_persists_and_set_changed` | An earlier fingerprint was reported again, and the set changed. |
 | `new_diagnostic_observed` | The case was quiet before and reports now. |
 | `no_diagnostic_in_either_execution` | Quiet in both runs. |
-| `incomplete_evidence` | One of the two runs did not finish the case; nothing is established. |
+| `incomplete_evidence` | Nothing is compared. In one of the two runs the case did not finish, the profile's controls were not verified, or a finding had no stack frame in your project. |
+
+Beside the observation, each case of a comparison has three lists of
+fingerprints. They say what was reported and nothing more:
+
+| List | Fingerprints |
+| --- | --- |
+| `no_longer_observed` | Reported in the baseline and not in this run. |
+| `still_observed` | Reported in both runs. |
+| `newly_observed` | Reported in this run and not in the baseline. |
+
+A case stops at its first report. A fingerprint that is new may have been
+reachable all along, and one that is no longer observed is not shown to be
+fixed. With `incomplete_evidence` all three lists are empty.
+
+`comparison.baseline` says what the store held under `baseline_report_id` when
+the report was read: `verified` (the baseline passes verification and yields
+exactly this comparison), `absent`, or `unreadable`. In the last two cases the
+comparison was checked against the retest's own evidence only.
 
 Function names and file names in a finding are checked before they are saved:
 a function must be spelled like a C or C++ name, and a file must be one the

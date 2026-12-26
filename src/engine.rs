@@ -17,8 +17,8 @@ use crate::{
     isolation::{Isolation, Policy},
     model::{Limitation, OperationKind},
     report::{
-        Comparison, DEFINITION_FORMAT, Definition, Platform, Report, RunLock, SCHEMA, Saved,
-        Staging, Store, private_dir, valid_report_id,
+        Baseline, Comparison, DEFINITION_FORMAT, Definition, Platform, Report, RunLock, SCHEMA,
+        Saved, Staging, Store, private_dir, valid_report_id,
     },
     toolchain::Toolchain,
     trace::{Operation, Phase, Trace},
@@ -313,6 +313,7 @@ impl Engine {
         let comparison = match (&baseline, verdict.comparison) {
             (Some(baseline), Some(detail)) => Some(Comparison {
                 baseline_report_id: baseline.id.clone(),
+                baseline: None,
                 detail,
             }),
             (None, None) => None,
@@ -320,7 +321,7 @@ impl Engine {
         };
         let mut limitations = verdict.limitations;
         limitations.extend(common_limitations(&isolation));
-        let report = Report {
+        let mut report = Report {
             schema: SCHEMA.into(),
             id: trace.id.clone(),
             trace_id: trace.id.clone(),
@@ -343,6 +344,10 @@ impl Engine {
         };
         trace.phase(Phase::Publication, None)?;
         self.store.publish(staging, &report)?;
+        // Publication held the comparison to the baseline in the store.
+        if let Some(comparison) = &mut report.comparison {
+            comparison.baseline = Some(Baseline::Verified);
+        }
         Ok(report)
     }
 }

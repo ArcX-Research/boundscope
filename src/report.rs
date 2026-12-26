@@ -83,10 +83,31 @@ impl Definition {
     }
 }
 
+/// What the store held under a comparison's baseline ID when the report was
+/// read. A fact about the store at that moment: it is never saved with a
+/// report, and a saved report that states it is refused.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Baseline {
+    /// The baseline is in the store, passes verification, has the same
+    /// definition, and yields exactly the saved comparison.
+    Verified,
+    /// No report with that ID is in the store. The comparison was checked
+    /// against this report's own evidence only.
+    Absent,
+    /// An entry with that ID is in the store and cannot be read or does not
+    /// pass verification. The comparison was checked against this report's
+    /// own evidence only.
+    Unreadable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
     pub baseline_report_id: String,
+    /// Set by the store whenever it reads the report.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
     pub detail: ComparisonDetail,
 }
 
@@ -361,6 +382,13 @@ impl Store {
         if !valid_report_id(id) {
             return Err("report ID must be 32 lowercase hexadecimal characters".into());
         }
+        self.read(id, true)
+    }
+
+    /// Read and verify one report. With `baseline`, a retest's comparison is
+    /// also held to the baseline it names. The baseline itself is read
+    /// without that step, so one call verifies at most two reports.
+    fn read(&self, id: &str, baseline: bool) -> Result<Saved> {
         (|| {
             let dir = Directory::open(&self.root)?.directory(Path::new(id))?;
             let bytes = dir.read(Path::new("report.json"), REPORT_BYTES)?;
@@ -370,11 +398,56 @@ impl Store {
                 report_v1::SCHEMA => {
                     report_v1::load(&dir, id, &bytes).map(|r| Saved::V1(Box::new(r)))
                 }
-                SCHEMA => verify(&dir, id, &bytes).map(|r| Saved::V2(Box::new(r))),
+                SCHEMA => {
+                    let mut report = verify(&dir, id, &bytes)?;
+                    if baseline {
+                        self.check_baseline(&mut report)?;
+                    }
+                    Ok(Saved::V2(Box::new(report)))
+                }
                 _ => Err("saved report identity/schema mismatch".into()),
             }
         })()
         .map_err(|error: String| format!("report {id}: {error}"))
+    }
+
+    /// Hold a retest's comparison to the baseline it names, and record what
+    /// the store holds under that name. A baseline that is here and verifies
+    /// must have the same definition and yield exactly the saved comparison.
+    /// Without one, the comparison rests on the report's own evidence.
+    fn check_baseline(&self, report: &mut Report) -> Result<()> {
+        let Some(comparison) = &report.comparison else {
+            return Ok(());
+        };
+        let id = &comparison.baseline_report_id;
+        let state = match self.read(id, false) {
+            Ok(Saved::V2(baseline)) => {
+                if baseline.definition_sha256 != report.definition_sha256 {
+                    return Err("saved comparison names a baseline with another definition".into());
+                }
+                let supported = report
+                    .evidence
+                    .compare(&report.definition.target, &baseline.evidence);
+                if supported.as_ref() != Some(&comparison.detail) {
+                    return Err(
+                        "saved comparison differs from the one its baseline supports".into(),
+                    );
+                }
+                Baseline::Verified
+            }
+            // No retest compares against a report of schema v1.
+            Ok(Saved::V1(_)) => {
+                return Err("saved comparison names a baseline of another schema".into());
+            }
+            Err(_) => match fs::symlink_metadata(self.root.join(id)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Baseline::Absent,
+                _ => Baseline::Unreadable,
+            },
+        };
+        if let Some(comparison) = &mut report.comparison {
+            comparison.baseline = Some(state);
+        }
+        Ok(())
     }
 
     /// A bounded part of one captured stream of a saved report: at most
@@ -464,8 +537,18 @@ impl Store {
             return Err("report exceeds size limit".into());
         }
         write_private(&staging.path().join("report.json"), &bytes)?;
-        verify(&Directory::open(staging.path())?, &report.id, &bytes)
+        let mut saved = verify(&Directory::open(staging.path())?, &report.id, &bytes)
+            .and_then(|mut saved| self.check_baseline(&mut saved).map(|()| saved))
             .map_err(|error| format!("report failed its own verification: {error}"))?;
+        // A retest is published only while the baseline its comparison rests
+        // on is still in the store and still verifies.
+        if saved
+            .comparison
+            .take()
+            .is_some_and(|comparison| comparison.baseline != Some(Baseline::Verified))
+        {
+            return Err("baseline changed during execution; evidence was not published".into());
+        }
         let destination = self.root.join(&report.id);
         rename_new(staging.path(), &destination)?;
         // The directory moved; dropping the guard only attempts to remove the old path.
@@ -512,11 +595,9 @@ fn verify(dir: &Directory, id: &str, bytes: &[u8]) -> Result<Report> {
     {
         return Err("saved report parts describe different operations".into());
     }
-    if report
-        .comparison
-        .as_ref()
-        .is_some_and(|comparison| !valid_report_id(&comparison.baseline_report_id))
-    {
+    if report.comparison.as_ref().is_some_and(|comparison| {
+        !valid_report_id(&comparison.baseline_report_id) || comparison.baseline_report_id == id
+    }) {
         return Err("saved comparison does not name a baseline report".into());
     }
     // The manifest lists exactly the files this definition and evidence call

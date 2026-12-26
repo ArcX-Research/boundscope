@@ -10,6 +10,7 @@ use boundscope::{
     instrument::{ControlStatus, Profile},
     isolation::Policy,
     model::{CaseStatus, Limitation, Outcome, OutcomeClass},
+    report::{Baseline, Report},
     trace::{Event, Phase},
 };
 use common::{
@@ -123,17 +124,44 @@ fn a_compiler_that_changes_while_it_is_used_is_not_published() {
     assert_nothing_published(&fixture);
 }
 
-/// A compiler that builds what it is asked to build, without the arguments
-/// that match a shell pattern.
-fn use_compiler_without(fixture: &Fixture, dropped: &str) {
+/// Register a compiler that builds what it is asked to build, and leaves out
+/// the arguments that match a shell pattern while the returned marker file
+/// exists. Its own bytes never change, so neither does the definition.
+fn use_compiler_without(fixture: &Fixture, dropped: &str) -> std::path::PathBuf {
+    let marker = fixture.write("dropping", "");
     let wrapper = fixture.script(
         "wrapper",
         &format!(
-            "for argument do\n  shift\n  case \"$argument\" in\n    {dropped}) ;;\n    *) set -- \"$@\" \"$argument\" ;;\n  esac\ndone\nexec {} \"$@\"\n",
+            "if [ -e {} ]; then\n  for argument do\n    shift\n    case \"$argument\" in\n      {dropped}) ;;\n      *) set -- \"$@\" \"$argument\" ;;\n    esac\n  done\nfi\nexec {} \"$@\"\n",
+            shell_word(&marker),
             shell_word(&common::compiler())
         ),
     );
     fixture.use_compiler(&wrapper);
+    marker
+}
+
+/// Nothing is established for any case, and no fingerprint is listed.
+fn assert_nothing_compared(report: &Report) {
+    for compared in comparison(report) {
+        assert_eq!(
+            compared.observation,
+            Observation::IncompleteEvidence,
+            "{compared:?}"
+        );
+        assert!(
+            compared.no_longer_observed.is_empty()
+                && compared.still_observed.is_empty()
+                && compared.newly_observed.is_empty(),
+            "{compared:?}"
+        );
+    }
+    let summary = report.summary();
+    let listed = &summary["comparison"]["detail"]["profiles"][0]["cases"];
+    for case in listed.as_array().unwrap() {
+        assert_eq!(case["observation"], "incomplete_evidence");
+        assert_eq!(case["no_longer_observed"], json!([]));
+    }
 }
 
 #[test]
@@ -153,9 +181,17 @@ fn a_compiler_that_drops_the_instrumentation_never_yields_a_clean_result() {
         assert_eq!(report.outcome, Outcome::Incomplete);
     }
     let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
-    // Builds everything it is asked to build, without any sanitizer.
-    use_compiler_without(&fixture, &format!("{SANITIZERS}|-Wl,--defsym=*"));
-    let report = fixture.check();
+    let marker = use_compiler_without(&fixture, &format!("{SANITIZERS}|-Wl,--defsym=*"));
+    // With the sanitizers in place, the overflow is found.
+    fs::remove_file(&marker).unwrap();
+    let baseline = fixture.check();
+    assert_eq!(baseline.outcome, Outcome::FindingsObserved, "{baseline:#?}");
+    assert_eq!(executed(&baseline, "oob").findings.len(), 1);
+
+    // From here on the compiler builds everything it is asked to build,
+    // without any sanitizer. The source is unchanged.
+    fs::write(&marker, "").unwrap();
+    let report = fixture.retest(&baseline.id).unwrap();
     assert!(built(&report), "{}", build_stderr(&fixture, &report));
     let run = profile(&report);
     // The control with a known fault reported nothing: the instruments are
@@ -179,7 +215,248 @@ fn a_compiler_that_drops_the_instrumentation_never_yields_a_clean_result() {
     let summary = report.summary();
     assert_eq!(summary["profiles"][0]["status"], "instrument_unverified");
     assert_eq!(summary["profiles"][0]["controls"], "failed");
+    // The comparison does not say that the earlier finding is gone: nothing
+    // seen under this profile was established.
+    assert_nothing_compared(&report);
+    let oob = &comparison(&report)[1];
+    assert_eq!(
+        (oob.case_id.as_str(), oob.earlier, oob.current),
+        (
+            "oob",
+            Some(CaseStatus::SanitizerError),
+            Some(CaseStatus::NoErrorObserved)
+        )
+    );
     fixture.store().load(&report.id).unwrap();
+
+    // The mirror: with the sanitizers back, a retest of the unverified run
+    // reports the overflow, and does not call it new.
+    fs::remove_file(&marker).unwrap();
+    let again = fixture.retest(&report.id).unwrap();
+    assert_eq!(again.outcome, Outcome::FindingsObserved);
+    assert_eq!(profile(&again).status, ProfileStatus::Complete);
+    assert_nothing_compared(&again);
+    let oob = &comparison(&again)[1];
+    assert_eq!(
+        (oob.earlier, oob.current),
+        (
+            Some(CaseStatus::NoErrorObserved),
+            Some(CaseStatus::SanitizerError)
+        )
+    );
+    fixture.store().load(&again.id).unwrap();
+    // A saved report cannot state it either.
+    common::rewrite_report(&fixture.saved(&report.id), |document| {
+        let oob = compared(document);
+        oob["observation"] = json!("earlier_diagnostic_not_observed");
+        oob["no_longer_observed"] = json!([baseline_fingerprint(&baseline)]);
+    });
+    let error = fixture.store().load(&report.id).unwrap_err();
+    assert!(
+        error.contains("comparison is not supported by the evidence"),
+        "{error}"
+    );
+}
+
+fn baseline_fingerprint(report: &Report) -> String {
+    executed(report, "oob").findings[0].fingerprint.clone()
+}
+
+#[test]
+fn a_case_that_did_not_run_in_a_retest_is_not_listed_as_no_longer_observed() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    let baseline = fixture.check();
+    assert_eq!(baseline.outcome, Outcome::FindingsObserved);
+    // An edit that does not compile: no case runs.
+    fixture.write("main.c", format!("{CASES}\nthis does not compile\n"));
+    let broken = fixture.retest(&baseline.id).unwrap();
+    assert!(!built(&broken) && cases(&broken).is_empty());
+    assert_eq!(broken.outcome, Outcome::Incomplete);
+    assert_nothing_compared(&broken);
+    let oob = &comparison(&broken)[1];
+    assert_eq!(
+        (oob.earlier, oob.current),
+        (Some(CaseStatus::SanitizerError), None)
+    );
+    fixture.store().load(&broken.id).unwrap();
+    // A saved report cannot list the fingerprint either.
+    common::rewrite_report(&fixture.saved(&broken.id), |document| {
+        compared(document)["no_longer_observed"] = json!([baseline_fingerprint(&baseline)]);
+    });
+    let error = fixture.store().load(&broken.id).unwrap_err();
+    assert!(
+        error.contains("comparison is not supported by the evidence"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_saved_comparison_is_held_to_its_baseline_while_the_store_has_it() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    let baseline = fixture.check();
+    let retest = fixture.retest(&baseline.id).unwrap();
+    assert_eq!(
+        comparison(&retest)[1].observation,
+        Observation::SameDiagnosticPersists
+    );
+    let store = fixture.store();
+    let state = |report: &Report| report.comparison.as_ref().unwrap().baseline;
+    // The run that wrote the comparison, and a later reader, found the
+    // baseline in the store and the same comparison from it.
+    assert_eq!(state(&retest), Some(Baseline::Verified));
+    assert_eq!(
+        state(&store.load(&retest.id).unwrap()),
+        Some(Baseline::Verified)
+    );
+    assert_eq!(retest.summary()["comparison"]["baseline"], "verified");
+    // That is a fact about the store: the file does not hold it.
+    let path = fixture.saved(&retest.id).join("report.json");
+    let original = fs::read(&path).unwrap();
+    let document: Value = serde_json::from_slice(&original).unwrap();
+    assert!(document["comparison"].get("baseline").is_none());
+    assert_eq!(document["comparison"]["baseline_report_id"], baseline.id);
+
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        common::rewrite_report(&fixture.saved(&retest.id), |document| edit(document));
+        let loaded = store.load(&retest.id);
+        fs::write(&path, &original).unwrap();
+        loaded
+    };
+    let fingerprint = baseline_fingerprint(&baseline);
+    // A quiet case said to have reported before: no fingerprint supports it.
+    let invented = |document: &mut Value| {
+        let safe = &mut document["comparison"]["detail"]["profiles"][0]["cases"][0];
+        safe["earlier"] = json!("sanitizer_error");
+        safe["observation"] = json!("earlier_diagnostic_not_observed");
+    };
+    // The persisting finding rewritten as a new one that replaced another.
+    // Every member agrees with every other, and with this report's evidence.
+    let rewritten = |document: &mut Value| {
+        let oob = compared(document);
+        oob["still_observed"] = json!([]);
+        oob["newly_observed"] = json!([fingerprint]);
+        oob["no_longer_observed"] = json!(["0123456789abcdef0123456789abcdef"]);
+        oob["observation"] = json!("different_diagnostic_observed");
+    };
+    let unsupported = "comparison is not supported by the evidence";
+    let differs = "saved comparison differs from the one its baseline supports";
+    let unnamed = "saved comparison does not name a baseline report";
+    for (expected, edit) in [
+        (unsupported, &invented as &dyn Fn(&mut Value)),
+        (differs, &rewritten),
+        (unnamed, &|document: &mut Value| {
+            document["comparison"]["baseline_report_id"] = json!(retest.id)
+        }),
+        ("invalid saved report", &|document: &mut Value| {
+            document["comparison"]["baseline"] = json!("verified")
+        }),
+    ] {
+        let error = edited(edit).unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+
+    // A report that names a baseline the store does not hold says so. Its
+    // comparison rests on its own evidence alone.
+    let elsewhere = edited(&|document: &mut Value| {
+        document["comparison"]["baseline_report_id"] = json!("f".repeat(32))
+    })
+    .unwrap();
+    assert_eq!(state(&elsewhere), Some(Baseline::Absent));
+    assert_eq!(elsewhere.summary()["comparison"]["baseline"], "absent");
+
+    // The same once the baseline itself is taken out of the store.
+    let kept = fixture.saved(&baseline.id);
+    let moved = store.root.parent().unwrap().join("moved-baseline");
+    fs::rename(&kept, &moved).unwrap();
+    assert_eq!(
+        state(&store.load(&retest.id).unwrap()),
+        Some(Baseline::Absent)
+    );
+    let listed = store.list(20).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["comparison"]["baseline"], "absent");
+    // What contradicts the report itself is still refused. What only the
+    // baseline could contradict now loads: the summary says why.
+    assert!(edited(&invented).unwrap_err().contains(unsupported));
+    assert_eq!(state(&edited(&rewritten).unwrap()), Some(Baseline::Absent));
+
+    // A baseline that is there and does not verify is said to be unreadable.
+    fs::rename(&moved, &kept).unwrap();
+    let baseline_file = kept.join("report.json");
+    let untouched = fs::read(&baseline_file).unwrap();
+    common::rewrite_report(&kept, |document| {
+        document["outcome"] = json!("no_errors_observed")
+    });
+    assert!(store.load(&baseline.id).is_err());
+    assert_eq!(
+        state(&store.load(&retest.id).unwrap()),
+        Some(Baseline::Unreadable)
+    );
+    fs::write(&baseline_file, untouched).unwrap();
+    assert_eq!(
+        state(&store.load(&retest.id).unwrap()),
+        Some(Baseline::Verified)
+    );
+
+    // Another report of the store is not the baseline: its definition differs.
+    fixture.edit_target(|target| target["cases"][0]["stdin"] = json!("other\n"));
+    let other = fixture.check();
+    assert_ne!(other.definition_sha256, retest.definition_sha256);
+    let error = edited(&|document: &mut Value| {
+        document["comparison"]["baseline_report_id"] = json!(other.id)
+    })
+    .unwrap_err();
+    assert!(
+        error.contains("saved comparison names a baseline with another definition"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_retest_is_not_published_once_its_baseline_is_gone() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    let fixture = Fixture::new(CASES, vec![case("safe"), case("oob")]);
+    // A compiler that, while it compiles, moves away the directory named in
+    // the file `victim`. Programs under test can do the same to the store.
+    let victim = fixture.write("victim", "");
+    fs::remove_file(&victim).unwrap();
+    let moved = fixture.store().root.parent().unwrap().join("moved");
+    let wrapper = fixture.script(
+        "wrapper",
+        &format!(
+            "if [ -e {victim} ]; then\n  /bin/mv \"$(/bin/cat {victim})\" {moved}\n  /bin/rm {victim}\nfi\nexec {} \"$@\"\n",
+            shell_word(&common::compiler()),
+            victim = shell_word(&victim),
+            moved = shell_word(&moved),
+        ),
+    );
+    fixture.use_compiler(&wrapper);
+    let baseline = fixture.check();
+    assert_eq!(baseline.outcome, Outcome::FindingsObserved);
+    fs::write(&victim, fixture.saved(&baseline.id).to_str().unwrap()).unwrap();
+    let error = fixture.retest(&baseline.id).unwrap_err();
+    assert!(
+        error.contains("baseline changed during execution; evidence was not published"),
+        "{error}"
+    );
+    assert!(moved.join("report.json").is_file());
+    assert!(fixture.store().list(20).unwrap().is_empty());
+    assert!(fixture.leftovers().is_empty());
+    // With the baseline back, the same retest is published.
+    fs::rename(&moved, fixture.saved(&baseline.id)).unwrap();
+    let retest = fixture.retest(&baseline.id).unwrap();
+    assert_eq!(
+        retest.comparison.as_ref().unwrap().baseline,
+        Some(Baseline::Verified)
+    );
 }
 
 #[test]
@@ -374,8 +651,8 @@ fn a_retest_tells_a_persisting_diagnostic_from_a_different_one() {
     let compared = &comparison(&same)[0];
     assert_eq!(compared.observation, Observation::SameDiagnosticPersists);
     assert_eq!(wire(&compared.observation), "same_diagnostic_persists");
-    assert_eq!(compared.persisting, std::slice::from_ref(&earlier));
-    assert!(compared.resolved.is_empty() && compared.introduced.is_empty());
+    assert_eq!(compared.still_observed, std::slice::from_ref(&earlier));
+    assert!(compared.no_longer_observed.is_empty() && compared.newly_observed.is_empty());
 
     // A change that removes the overflow and reads the memory after freeing it.
     let different = FILL.replace("index <= count", "index < count").replace(
@@ -395,10 +672,10 @@ fn a_retest_tells_a_persisting_diagnostic_from_a_different_one() {
         Observation::DifferentDiagnosticObserved
     );
     assert_eq!(wire(&compared.observation), "different_diagnostic_observed");
-    assert_eq!(compared.resolved, std::slice::from_ref(&earlier));
-    assert!(compared.persisting.is_empty());
-    assert_eq!(compared.introduced.len(), 1);
-    assert_ne!(compared.introduced[0], earlier);
+    assert_eq!(compared.no_longer_observed, std::slice::from_ref(&earlier));
+    assert!(compared.still_observed.is_empty());
+    assert_eq!(compared.newly_observed.len(), 1);
+    assert_ne!(compared.newly_observed[0], earlier);
     assert_eq!(cases(&other)[0].findings[0].kind, "heap-use-after-free");
     // Each retest is linked to the same preserved baseline.
     for retest in [&same, &other] {
@@ -677,7 +954,7 @@ fn a_saved_report_is_believed_only_as_far_as_its_evidence_goes() {
             compared(d)["current"] = json!("no_error_observed")
         }),
         ("comparison is not supported by the evidence", |d| {
-            compared(d)["persisting"] = json!([]);
+            compared(d)["still_observed"] = json!([]);
         }),
         ("comparison differs from the definition", |d| {
             compared(d)["case_id"] = json!("other")
@@ -705,6 +982,8 @@ fn a_saved_report_is_believed_only_as_far_as_its_evidence_goes() {
     );
     assert!(damaged.get("outcome").is_none());
     assert_eq!(entry(&retest.id)["outcome"], "findings_observed");
+    // The retest says that its baseline could not be read.
+    assert_eq!(entry(&retest.id)["comparison"]["baseline"], "unreadable");
     // A retest needs a baseline that verifies.
     assert!(fixture.retest(&baseline.id).is_err());
     // The same holds for traces.

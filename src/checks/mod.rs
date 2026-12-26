@@ -55,7 +55,7 @@ pub enum Evidence {
 }
 
 /// How a retest differs from its baseline.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComparisonDetail {
     Cases(cases::Comparison),
@@ -100,6 +100,17 @@ impl Evidence {
         match self {
             Self::Cases(evidence) => evidence.streams(),
             Self::Fuzz(_) | Self::Proof(_) | Self::Static(_) => Vec::new(),
+        }
+    }
+
+    /// How this evidence differs from a baseline's, as a retest of `target`
+    /// states it. `None` when the two are not evidence of one kind.
+    pub fn compare(&self, target: &Target, baseline: &Self) -> Option<ComparisonDetail> {
+        match (self, baseline) {
+            (Self::Cases(current), Self::Cases(earlier)) => Some(ComparisonDetail::Cases(
+                cases::compare(target, earlier, current),
+            )),
+            _ => None,
         }
     }
 

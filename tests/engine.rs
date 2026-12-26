@@ -257,7 +257,8 @@ fn fixed_source_retest_preserves_baseline_and_rejects_changed_inputs() {
     let compared = &comparison(&fixed)[0];
     assert_eq!(compared.earlier, Some(CaseStatus::SanitizerError));
     assert_eq!(compared.current, Some(CaseStatus::NoErrorObserved));
-    assert_eq!(compared.resolved.len(), 1);
+    assert_eq!(compared.no_longer_observed.len(), 1);
+    assert!(compared.still_observed.is_empty() && compared.newly_observed.is_empty());
     assert_eq!(
         compared.observation,
         Observation::EarlierDiagnosticNotObserved

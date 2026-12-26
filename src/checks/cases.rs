@@ -153,29 +153,34 @@ pub struct Evidence {
     pub cancelled: bool,
 }
 
-/// What two executions of one case show together. `same_diagnostic_persists`
-/// and `different_diagnostic_observed` are kept apart: after a change that
-/// trades one error for another, the earlier error is gone and the case is
-/// still not fixed.
+/// What two executions of one case show together, in terms of the finding
+/// fingerprints each reported. `same_diagnostic_persists` and
+/// `different_diagnostic_observed` are kept apart: after a change that trades
+/// one error for another, the earlier report is gone and the case is still
+/// not fixed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Observation {
-    /// The earlier diagnostic was not observed, and nothing else was.
+    /// The case reported before and finished without a report now.
     EarlierDiagnosticNotObserved,
     NoDiagnosticInEitherExecution,
-    /// The case was quiet before and reports a diagnostic now.
+    /// The case was quiet before and reports now.
     NewDiagnosticObserved,
-    /// Exactly the earlier diagnostics were observed again.
+    /// Exactly the earlier fingerprints were reported again.
     SameDiagnosticPersists,
-    /// None of the earlier diagnostics was observed; another one was.
+    /// None of the earlier fingerprints was reported; another one was.
     DifferentDiagnosticObserved,
-    /// An earlier diagnostic was observed again, and the set changed.
+    /// An earlier fingerprint was reported again, and the set changed.
     DiagnosticPersistsAndSetChanged,
-    /// One of the two executions did not run to its own end; nothing is
-    /// established.
+    /// One of the two executions did not establish what the case shows
+    /// ([`established`]); nothing is compared.
     IncompleteEvidence,
 }
 
+/// The three lists name what was seen and nothing more. A case stops at its
+/// first report, so a fingerprint that is new here may have been reachable
+/// all along, and one that is gone may only be hidden behind another. All
+/// three are empty when the observation is `incomplete_evidence`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CaseComparison {
@@ -184,12 +189,12 @@ pub struct CaseComparison {
     pub earlier: Option<CaseStatus>,
     /// `null` when the case was not executed in this run.
     pub current: Option<CaseStatus>,
-    /// Finding fingerprints seen in the baseline and not in this run.
-    pub resolved: Vec<String>,
-    /// Finding fingerprints seen in both runs.
-    pub persisting: Vec<String>,
-    /// Finding fingerprints seen only in this run.
-    pub introduced: Vec<String>,
+    /// Fingerprints reported in the baseline and not in this run.
+    pub no_longer_observed: Vec<String>,
+    /// Fingerprints reported in both runs.
+    pub still_observed: Vec<String>,
+    /// Fingerprints reported in this run and not in the baseline.
+    pub newly_observed: Vec<String>,
     pub observation: Observation,
 }
 
@@ -361,37 +366,57 @@ fn fingerprints(case: Option<&CaseResult>) -> BTreeSet<&str> {
         .collect()
 }
 
-fn compare_case(
-    id: &str,
-    earlier: Option<&CaseResult>,
-    current: Option<&CaseResult>,
-) -> CaseComparison {
-    let before = fingerprints(earlier);
-    let after = fingerprints(current);
-    let list = |set: Vec<&&str>| {
-        set.into_iter()
-            .map(|print| print.to_string())
-            .collect::<Vec<_>>()
-    };
-    let resolved = list(before.difference(&after).collect());
-    let persisting = list(before.intersection(&after).collect());
-    let introduced = list(after.difference(&before).collect());
+/// One run's half of a case comparison: the profile run, and the case in it.
+type Side<'a> = (Option<&'a ProfileRun>, Option<&'a CaseResult>);
+
+/// Whether a run established what a case shows: the profile's controls were
+/// verified, the case ran to an observation, and every finding has a frame
+/// in the project. A fingerprint without one rests on frames outside the
+/// project and changes with the symbolizer.
+fn established((run, case): Side<'_>) -> bool {
+    let verified = run
+        .and_then(|run| run.controls.as_ref())
+        .is_some_and(|controls| controls.status == ControlStatus::Verified);
+    verified
+        && case.is_some_and(|case| {
+            case.status.observed()
+                && case
+                    .findings
+                    .iter()
+                    .all(|finding| finding.stack.iter().any(|frame| frame.in_project()))
+        })
+}
+
+/// Compare one case. Fingerprints are compared only when both runs
+/// established the case; otherwise nothing is listed, so that a case that
+/// did not run, or ran under instruments that were not verified, never reads
+/// as a finding that went away.
+fn compare_case(id: &str, earlier: Side<'_>, current: Side<'_>) -> CaseComparison {
     let mut compared = CaseComparison {
         case_id: id.into(),
-        earlier: earlier.map(|case| case.status),
-        current: current.map(|case| case.status),
-        resolved,
-        persisting,
-        introduced,
+        earlier: earlier.1.map(|case| case.status),
+        current: current.1.map(|case| case.status),
+        no_longer_observed: Vec::new(),
+        still_observed: Vec::new(),
+        newly_observed: Vec::new(),
         observation: Observation::IncompleteEvidence,
     };
-    compared.observation = compared.conclusion();
+    if established(earlier) && established(current) {
+        let before = fingerprints(earlier.1);
+        let after = fingerprints(current.1);
+        let list = |prints: Vec<&&str>| prints.into_iter().map(|print| print.to_string()).collect();
+        compared.no_longer_observed = list(before.difference(&after).collect());
+        compared.still_observed = list(before.intersection(&after).collect());
+        compared.newly_observed = list(after.difference(&before).collect());
+        compared.observation = compared.conclusion();
+    }
     compared
 }
 
 impl CaseComparison {
-    /// The observation the statuses and fingerprint sets support. One rule
-    /// for writing a comparison and for checking a saved one.
+    /// The observation the statuses and fingerprint lists support when both
+    /// runs established the case. One rule for writing a comparison and for
+    /// checking a saved one.
     fn conclusion(&self) -> Observation {
         use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
         match (self.earlier, self.current) {
@@ -399,9 +424,9 @@ impl CaseComparison {
             (Some(Quiet), Some(Quiet)) => Observation::NoDiagnosticInEitherExecution,
             (Some(Quiet), Some(Diagnosed)) => Observation::NewDiagnosticObserved,
             (Some(Diagnosed), Some(Diagnosed)) => {
-                if self.resolved.is_empty() && self.introduced.is_empty() {
+                if self.no_longer_observed.is_empty() && self.newly_observed.is_empty() {
                     Observation::SameDiagnosticPersists
-                } else if self.persisting.is_empty() {
+                } else if self.still_observed.is_empty() {
                     Observation::DifferentDiagnosticObserved
                 } else {
                     Observation::DiagnosticPersistsAndSetChanged
@@ -412,38 +437,50 @@ impl CaseComparison {
     }
 
     /// Whether this comparison agrees with the case as this report executed
-    /// it. The baseline may be gone; the half that describes the current run
-    /// is checked against the evidence beside it, and the rest for coherence.
-    fn supported_by(&self, current: Option<&CaseResult>) -> bool {
-        let observed = fingerprints(current);
-        let stated: BTreeSet<&str> = self
-            .persisting
-            .iter()
-            .chain(&self.introduced)
-            .map(String::as_str)
-            .collect();
-        let earlier: BTreeSet<&str> = self
-            .resolved
-            .iter()
-            .chain(&self.persisting)
-            .map(String::as_str)
-            .collect();
-        self.current == current.map(|case| case.status)
-            && stated == observed
+    /// it. The half that describes the current run is checked against the
+    /// evidence beside it, and the half that describes the baseline for
+    /// coherence; the store checks that half against the baseline itself
+    /// when it holds one ([`crate::report::Baseline`]).
+    fn supported_by(&self, current: Side<'_>) -> bool {
+        let (gone, still, new) = (
+            &self.no_longer_observed,
+            &self.still_observed,
+            &self.newly_observed,
+        );
+        if self.current != current.1.map(|case| case.status) {
+            return false;
+        }
+        if self.observation == Observation::IncompleteEvidence {
+            // Nothing is claimed, so nothing is listed.
+            return gone.is_empty() && still.is_empty() && new.is_empty();
+        }
+        let before = union(gone, still);
+        let after = union(still, new);
+        established(current)
+            && self.earlier.is_some_and(CaseStatus::observed)
+            && after == fingerprints(current.1)
             // No fingerprint is listed twice, in one list or across two.
-            && stated.len() == self.persisting.len() + self.introduced.len()
-            && earlier.len() == self.resolved.len() + self.persisting.len()
-            && !self.resolved.iter().any(|print| observed.contains(print.as_str()))
-            && (self.earlier.is_some() || earlier.is_empty())
+            && before.len() == gone.len() + still.len()
+            && after.len() == still.len() + new.len()
+            && before.intersection(&after).count() == still.len()
+            // The baseline reported exactly when it has fingerprints.
+            && (self.earlier == Some(CaseStatus::SanitizerError)) != before.is_empty()
             && self.observation == self.conclusion()
     }
+}
+
+/// The fingerprints two lists of a comparison name together.
+fn union<'a>(first: &'a [String], second: &'a [String]) -> BTreeSet<&'a str> {
+    first.iter().chain(second).map(String::as_str).collect()
 }
 
 fn executed<'a>(run: Option<&'a ProfileRun>, id: &str) -> Option<&'a CaseResult> {
     run.and_then(|run| run.cases.iter().find(|case| case.id == id))
 }
 
-fn compare(target: &Target, earlier: &Evidence, current: &Evidence) -> Comparison {
+/// The comparison of a run with its baseline. A retest computes it, and the
+/// store computes it again from a baseline it still holds.
+pub fn compare(target: &Target, earlier: &Evidence, current: &Evidence) -> Comparison {
     Comparison {
         profiles: current
             .profiles
@@ -466,8 +503,8 @@ fn compare(target: &Target, earlier: &Evidence, current: &Evidence) -> Compariso
                             .map(|case| {
                                 compare_case(
                                     &case.id,
-                                    executed(old, &case.id),
-                                    executed(Some(run), &case.id),
+                                    (old, executed(old, &case.id)),
+                                    (Some(run), executed(Some(run), &case.id)),
                                 )
                             })
                             .collect()
@@ -822,20 +859,18 @@ impl Evidence {
                             .cases
                             .iter()
                             .flat_map(|case| {
-                                case.resolved
+                                case.no_longer_observed
                                     .iter()
-                                    .chain(&case.persisting)
-                                    .chain(&case.introduced)
+                                    .chain(&case.still_observed)
+                                    .chain(&case.newly_observed)
                             })
                             .any(|print| !diagnostics::valid_fingerprint(print))
                     {
                         return mismatch("comparison differs from the definition");
                     }
-                    if !compared
-                        .cases
-                        .iter()
-                        .all(|case| case.supported_by(executed(Some(run), &case.case_id)))
-                    {
+                    if !compared.cases.iter().all(|case| {
+                        case.supported_by((Some(run), executed(Some(run), &case.case_id)))
+                    }) {
                         return mismatch("comparison is not supported by the evidence");
                     }
                 }
@@ -935,12 +970,22 @@ mod tests {
         }
     }
 
-    fn finding(fingerprint: &str) -> Finding {
+    /// A finding whose stack has one frame, in the project or outside it.
+    fn framed(fingerprint: &str, scope: &str) -> Finding {
+        let mut frame = json!({"index": 0, "function": "main", "scope": scope});
+        if scope == "project" {
+            frame["file"] = json!("main.c");
+            frame["line"] = json!(1);
+        }
         serde_json::from_value(json!({
             "sanitizer": "AddressSanitizer", "kind": "heap-buffer-overflow",
-            "stack": [], "fingerprint": fingerprint
+            "stack": [frame], "fingerprint": fingerprint
         }))
         .unwrap()
+    }
+
+    fn finding(fingerprint: &str) -> Finding {
+        framed(fingerprint, "project")
     }
 
     fn case(id: &str, status: CaseStatus, prints: &[&str]) -> CaseResult {
@@ -982,6 +1027,25 @@ mod tests {
             controls: None,
             build: None,
             cases,
+        }
+    }
+
+    /// A profile run whose controls ended with `status`.
+    fn controlled(status: ControlStatus) -> ProfileRun {
+        let controls = Controls {
+            status,
+            source: instrument::control_path(Profile::AsanUbsan),
+            build: BuildRecord {
+                arguments: Vec::new(),
+                process: process("exited", Some(0)),
+                streams: logged(b""),
+                program_sha256: None,
+            },
+            runs: Vec::new(),
+        };
+        ProfileRun {
+            controls: Some(controls),
+            ..ran(Profile::AsanUbsan, ProfileStatus::Complete, Vec::new())
         }
     }
 
@@ -1267,113 +1331,291 @@ mod tests {
 
     #[test]
     fn comparison_tells_a_persisting_diagnostic_from_a_different_one() {
-        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed, TimedOut};
-        let observe = |earlier: Option<CaseResult>, current: Option<CaseResult>| {
-            compare_case("c", earlier.as_ref(), current.as_ref())
+        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
+        let verified = controlled(ControlStatus::Verified);
+        let observe = |earlier: CaseResult, current: CaseResult| {
+            compare_case(
+                "c",
+                (Some(&verified), Some(&earlier)),
+                (Some(&verified), Some(&current)),
+            )
         };
-        let same = observe(
-            Some(case("c", Diagnosed, &["aa"])),
-            Some(case("c", Diagnosed, &["aa"])),
-        );
+        let lists = |compared: &CaseComparison| {
+            [
+                compared.no_longer_observed.join(","),
+                compared.still_observed.join(","),
+                compared.newly_observed.join(","),
+            ]
+        };
+        let same = observe(case("c", Diagnosed, &["aa"]), case("c", Diagnosed, &["aa"]));
         assert_eq!(same.observation, Observation::SameDiagnosticPersists);
-        assert_eq!(
-            (
-                same.resolved.len(),
-                same.persisting.as_slice(),
-                same.introduced.len()
-            ),
-            (0, &["aa".to_string()][..], 0)
-        );
-        let different = observe(
-            Some(case("c", Diagnosed, &["aa"])),
-            Some(case("c", Diagnosed, &["bb"])),
-        );
+        assert_eq!(lists(&same), ["", "aa", ""]);
+        let different = observe(case("c", Diagnosed, &["aa"]), case("c", Diagnosed, &["bb"]));
         assert_eq!(
             different.observation,
             Observation::DifferentDiagnosticObserved
         );
-        assert_eq!(different.resolved, ["aa"]);
-        assert_eq!(different.introduced, ["bb"]);
-        assert!(different.persisting.is_empty());
+        assert_eq!(lists(&different), ["aa", "", "bb"]);
         let partly = observe(
-            Some(case("c", Diagnosed, &["aa", "bb"])),
-            Some(case("c", Diagnosed, &["bb", "cc"])),
+            case("c", Diagnosed, &["aa", "bb"]),
+            case("c", Diagnosed, &["bb", "cc"]),
         );
         assert_eq!(
             partly.observation,
             Observation::DiagnosticPersistsAndSetChanged
         );
+        assert_eq!(lists(&partly), ["aa", "bb", "cc"]);
+        let gone = observe(case("c", Diagnosed, &["aa"]), case("c", Quiet, &[]));
+        assert_eq!(gone.observation, Observation::EarlierDiagnosticNotObserved);
+        assert_eq!(lists(&gone), ["aa", "", ""]);
+        let quiet = observe(case("c", Quiet, &[]), case("c", Quiet, &[]));
         assert_eq!(
-            (&partly.resolved, &partly.persisting, &partly.introduced),
-            (
-                &vec!["aa".to_string()],
-                &vec!["bb".to_string()],
-                &vec!["cc".to_string()]
-            )
-        );
-        let fixed = observe(
-            Some(case("c", Diagnosed, &["aa"])),
-            Some(case("c", Quiet, &[])),
-        );
-        assert_eq!(fixed.observation, Observation::EarlierDiagnosticNotObserved);
-        assert_eq!(fixed.resolved, ["aa"]);
-        assert_eq!(
-            observe(Some(case("c", Quiet, &[])), Some(case("c", Quiet, &[]))).observation,
+            quiet.observation,
             Observation::NoDiagnosticInEitherExecution
         );
+        assert_eq!(lists(&quiet), ["", "", ""]);
+        let new = observe(case("c", Quiet, &[]), case("c", Diagnosed, &["aa"]));
+        assert_eq!(new.observation, Observation::NewDiagnosticObserved);
+        assert_eq!(lists(&new), ["", "", "aa"]);
+        let wire = serde_json::to_value(&partly).unwrap();
         assert_eq!(
-            observe(
-                Some(case("c", Quiet, &[])),
-                Some(case("c", Diagnosed, &["aa"]))
-            )
-            .observation,
-            Observation::NewDiagnosticObserved
-        );
-        // Anything short of two complete observations establishes nothing.
-        for (earlier, current) in [
             (
-                Some(case("c", Diagnosed, &["aa"])),
-                Some(case("c", TimedOut, &[])),
+                &wire["no_longer_observed"],
+                &wire["still_observed"],
+                &wire["newly_observed"],
+                &wire["observation"]
             ),
-            (Some(case("c", TimedOut, &[])), Some(case("c", Quiet, &[]))),
-            (None, Some(case("c", Quiet, &[]))),
-            (Some(case("c", Diagnosed, &["aa"])), None),
-        ] {
-            let compared = observe(earlier, current);
-            assert_eq!(compared.observation, Observation::IncompleteEvidence);
-        }
-        // A saved comparison is held to the case as its own report ran it.
-        let now = case("c", Diagnosed, &["bb", "cc"]);
-        assert!(partly.supported_by(Some(&now)));
-        type Edit = fn(&mut CaseComparison);
-        let edits: [Edit; 8] = [
-            // The claim that matters most: "the earlier diagnostic is gone".
-            |c| c.observation = Observation::EarlierDiagnosticNotObserved,
-            |c| c.current = Some(Quiet),
-            |c| c.introduced.clear(),
-            |c| c.persisting.push("dd".into()),
-            |c| c.introduced.push("bb".into()),
-            |c| c.resolved.push("cc".into()),
-            |c| c.resolved.push("aa".into()),
-            |c| c.earlier = None,
-        ];
-        for (number, edit) in edits.iter().enumerate() {
-            let mut edited = partly.clone();
-            edit(&mut edited);
-            assert!(!edited.supported_by(Some(&now)), "edit {number}");
-        }
-        assert!(!partly.supported_by(None));
-        assert!(!partly.supported_by(Some(&case("c", Diagnosed, &["bb"]))));
-        let missing = observe(Some(case("c", Diagnosed, &["aa"])), None);
-        assert!(missing.supported_by(None));
-        assert_eq!((missing.earlier, missing.current), (Some(Diagnosed), None));
-        let wire = serde_json::to_value(&missing).unwrap();
-        assert_eq!(wire["current"], Value::Null);
-        assert_eq!(wire["observation"], "incomplete_evidence");
+            (
+                &json!(["aa"]),
+                &json!(["bb"]),
+                &json!(["cc"]),
+                &json!("diagnostic_persists_and_set_changed")
+            )
+        );
         assert_eq!(
             serde_json::to_value(Observation::DifferentDiagnosticObserved).unwrap(),
             "different_diagnostic_observed"
         );
+    }
+
+    /// Every pair of statuses a comparison could be asked about, with
+    /// findings in the project.
+    fn pairs() -> Vec<(CaseResult, CaseResult)> {
+        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
+        vec![
+            (case("c", Diagnosed, &["aa"]), case("c", Quiet, &[])),
+            (case("c", Quiet, &[]), case("c", Diagnosed, &["aa"])),
+            (case("c", Quiet, &[]), case("c", Quiet, &[])),
+            (case("c", Diagnosed, &["aa"]), case("c", Diagnosed, &["aa"])),
+            (case("c", Diagnosed, &["aa"]), case("c", Diagnosed, &["bb"])),
+        ]
+    }
+
+    fn assert_nothing_established(compared: &CaseComparison, context: &str) {
+        assert_eq!(
+            compared.observation,
+            Observation::IncompleteEvidence,
+            "{context}"
+        );
+        assert!(
+            compared.no_longer_observed.is_empty()
+                && compared.still_observed.is_empty()
+                && compared.newly_observed.is_empty(),
+            "{context}: {compared:?}"
+        );
+    }
+
+    #[test]
+    fn a_comparison_needs_verified_controls_in_both_runs() {
+        let verified = controlled(ControlStatus::Verified);
+        let failed = controlled(ControlStatus::Failed);
+        let idle = ran(Profile::AsanUbsan, ProfileStatus::NotRun, Vec::new());
+        // The baseline, the retest, or both ran under instruments that were
+        // not shown to work, or the profile is missing from the baseline.
+        let runs = [
+            (Some(&verified), Some(&failed)),
+            (Some(&failed), Some(&verified)),
+            (Some(&failed), Some(&failed)),
+            (Some(&idle), Some(&verified)),
+            (None, Some(&verified)),
+        ];
+        for (number, (before, after)) in runs.into_iter().enumerate() {
+            for (earlier, current) in pairs() {
+                let compared = compare_case("c", (before, Some(&earlier)), (after, Some(&current)));
+                assert_nothing_established(&compared, &format!("runs {number}"));
+                // What each run recorded for the case is still stated.
+                assert_eq!(
+                    (compared.earlier, compared.current),
+                    (Some(earlier.status), Some(current.status))
+                );
+            }
+        }
+        // A saved comparison cannot state more under a failed control either.
+        for (earlier, current) in pairs() {
+            let stated = compare_case(
+                "c",
+                (Some(&verified), Some(&earlier)),
+                (Some(&verified), Some(&current)),
+            );
+            assert!(stated.supported_by((Some(&verified), Some(&current))));
+            assert!(!stated.supported_by((Some(&failed), Some(&current))));
+            assert!(!stated.supported_by((Some(&idle), Some(&current))));
+            assert!(!stated.supported_by((None, Some(&current))));
+        }
+    }
+
+    #[test]
+    fn a_case_that_did_not_reach_an_observation_is_compared_with_nothing() {
+        use CaseStatus::*;
+        let verified = controlled(ControlStatus::Verified);
+        let reported = case("c", SanitizerError, &["aa"]);
+        let run = Some(&verified);
+        for status in [
+            ExecutionFailed,
+            SanitizerLogIncomplete,
+            TimedOut,
+            OutputLimit,
+            DescendantsTerminated,
+            OutputIncomplete,
+            Cancelled,
+            SupervisorError,
+        ] {
+            let stopped = case("c", status, &[]);
+            // The case reported before and did not finish now: its earlier
+            // fingerprint is not listed as no longer observed.
+            let after = compare_case("c", (run, Some(&reported)), (run, Some(&stopped)));
+            assert_nothing_established(&after, &format!("{status:?} now"));
+            assert_eq!(after.current, Some(status));
+            assert!(after.supported_by((run, Some(&stopped))));
+            let before = compare_case("c", (run, Some(&stopped)), (run, Some(&reported)));
+            assert_nothing_established(&before, &format!("{status:?} before"));
+        }
+        // The same when the case did not run at all, as after a failed build.
+        let missing = compare_case("c", (run, Some(&reported)), (run, None));
+        assert_nothing_established(&missing, "not run now");
+        assert_eq!(
+            (missing.earlier, missing.current),
+            (Some(SanitizerError), None)
+        );
+        assert!(missing.supported_by((run, None)));
+        let wire = serde_json::to_value(&missing).unwrap();
+        assert_eq!(wire["current"], Value::Null);
+        assert_eq!(wire["observation"], "incomplete_evidence");
+        assert_eq!(wire["no_longer_observed"], json!([]));
+        assert_nothing_established(
+            &compare_case("c", (run, None), (run, Some(&reported))),
+            "not run before",
+        );
+        // A saved comparison that lists a fingerprint while it claims nothing
+        // is refused.
+        let mut listed = missing.clone();
+        listed.no_longer_observed.push("aa".into());
+        assert!(!listed.supported_by((run, None)));
+    }
+
+    #[test]
+    fn a_finding_without_a_frame_in_the_project_is_not_compared() {
+        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
+        let verified = controlled(ControlStatus::Verified);
+        let run = Some(&verified);
+        // The same report as the symbolizer left it when it could name no
+        // file: its fingerprint rests on frames outside the project.
+        let outside = CaseResult {
+            findings: vec![framed("ee", "outside_project")],
+            ..case("c", Diagnosed, &["ee"])
+        };
+        assert!(!outside.findings[0].stack[0].in_project());
+        let inside = case("c", Diagnosed, &["aa"]);
+        let quiet = case("c", Quiet, &[]);
+        for (earlier, current) in [
+            (&outside, &inside),
+            (&inside, &outside),
+            (&outside, &quiet),
+            (&quiet, &outside),
+            (&outside, &outside),
+        ] {
+            let compared = compare_case("c", (run, Some(earlier)), (run, Some(current)));
+            assert_nothing_established(&compared, "outside the project");
+            assert!(compared.supported_by((run, Some(current))));
+        }
+        // One finding outside the project is enough.
+        let mixed = CaseResult {
+            findings: vec![finding("aa"), framed("ee", "outside_project")],
+            ..case("c", Diagnosed, &["aa"])
+        };
+        let compared = compare_case("c", (run, Some(&inside)), (run, Some(&mixed)));
+        assert_nothing_established(&compared, "one outside");
+        // A saved comparison that states more about such a case is refused.
+        let mut stated = compared.clone();
+        stated.still_observed = vec!["aa".into()];
+        stated.newly_observed = vec!["ee".into()];
+        stated.observation = Observation::DiagnosticPersistsAndSetChanged;
+        assert_eq!(stated.observation, stated.conclusion());
+        assert!(!stated.supported_by((run, Some(&mixed))));
+    }
+
+    #[test]
+    fn a_saved_comparison_is_held_to_the_run_beside_it_and_to_itself() {
+        use CaseStatus::{NoErrorObserved as Quiet, SanitizerError as Diagnosed};
+        let verified = controlled(ControlStatus::Verified);
+        let run = Some(&verified);
+        let now = case("c", Diagnosed, &["bb", "cc"]);
+        let partly = compare_case(
+            "c",
+            (run, Some(&case("c", Diagnosed, &["aa", "bb"]))),
+            (run, Some(&now)),
+        );
+        assert!(partly.supported_by((run, Some(&now))));
+        type Edit = fn(&mut CaseComparison);
+        let edits: [Edit; 9] = [
+            // The claim that matters most: "the earlier diagnostic is gone".
+            |c| c.observation = Observation::EarlierDiagnosticNotObserved,
+            |c| c.current = Some(Quiet),
+            |c| c.newly_observed.clear(),
+            |c| c.still_observed.push("dd".into()),
+            |c| c.newly_observed.push("bb".into()),
+            |c| c.no_longer_observed.push("cc".into()),
+            |c| c.no_longer_observed.push("aa".into()),
+            |c| c.earlier = None,
+            |c| c.earlier = Some(CaseStatus::TimedOut),
+        ];
+        for (number, edit) in edits.iter().enumerate() {
+            let mut edited = partly.clone();
+            edit(&mut edited);
+            assert!(!edited.supported_by((run, Some(&now))), "edit {number}");
+        }
+        assert!(!partly.supported_by((run, None)));
+        assert!(!partly.supported_by((run, Some(&case("c", Diagnosed, &["bb"])))));
+
+        // The half that describes the baseline has to agree with itself: a
+        // baseline that reported has fingerprints, and a quiet one has none.
+        // Each edit below keeps the observation its statuses and lists
+        // support, and is refused for that half alone.
+        let quiet_now = case("c", Quiet, &[]);
+        let both_quiet = compare_case("c", (run, Some(&quiet_now)), (run, Some(&quiet_now)));
+        let mut invented = both_quiet.clone();
+        invented.earlier = Some(Diagnosed);
+        invented.observation = Observation::EarlierDiagnosticNotObserved;
+        assert_eq!(invented.observation, invented.conclusion());
+        assert!(both_quiet.supported_by((run, Some(&quiet_now))));
+        assert!(!invented.supported_by((run, Some(&quiet_now))));
+
+        let reports_now = case("c", Diagnosed, &["aa"]);
+        let new = compare_case("c", (run, Some(&quiet_now)), (run, Some(&reports_now)));
+        let mut different = new.clone();
+        different.earlier = Some(Diagnosed);
+        different.observation = Observation::DifferentDiagnosticObserved;
+        assert_eq!(different.observation, different.conclusion());
+        assert!(new.supported_by((run, Some(&reports_now))));
+        assert!(!different.supported_by((run, Some(&reports_now))));
+
+        let gone = compare_case("c", (run, Some(&reports_now)), (run, Some(&quiet_now)));
+        let mut hidden = gone.clone();
+        hidden.earlier = Some(Quiet);
+        hidden.observation = Observation::NoDiagnosticInEitherExecution;
+        assert_eq!(hidden.observation, hidden.conclusion());
+        assert!(gone.supported_by((run, Some(&quiet_now))));
+        assert!(!hidden.supported_by((run, Some(&quiet_now))));
     }
 
     #[test]
