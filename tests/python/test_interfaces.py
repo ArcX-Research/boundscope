@@ -7,6 +7,7 @@ import queue
 import re
 import select
 import shlex
+import signal
 import subprocess
 import tempfile
 import threading
@@ -183,6 +184,47 @@ class Interfaces(unittest.TestCase):
         finally:
             os.close(controller)
             os.close(terminal)
+
+    def test_a_read_command_requires_a_successful_write(self):
+        # No race with the writer. The read end is already closed at spawn.
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            result = subprocess.run([str(CLI), "list-targets"], cwd=self.root, stdout=writer,
+                                    stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"could not write the result to standard output", result.stderr)
+
+    def test_a_blocked_read_command_keeps_default_signal_actions(self):
+        # Write more than fits in a pipe. Readiness tells us the CLI
+        # reached the write, after any signal handlers were installed.
+        self.document["targets"][0]["cases"] = [
+            {"id": f"large{i}", "stdin": "a" * 65_536} for i in range(15)
+        ]
+        self.save_config()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig), subprocess.Popen(
+                    [str(CLI), "list-targets"], cwd=self.root, stdout=subprocess.PIPE) as process:
+                try:
+                    self.assertTrue(select.select([process.stdout], [], [], 10)[0])
+                    self.assertIsNone(process.poll())
+                    process.send_signal(sig)
+                    self.assertEqual(process.wait(timeout=3), -sig)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+    def test_a_truncated_capture_warns_without_changing_the_bytes(self):
+        self.document["targets"][0]["cases"] = [{"id": "large", "args": ["flood"]}]
+        self.document["targets"][0]["limits"]["output_bytes"] = 1024
+        self.save_config()
+        checked = self.cli("check", "fixture")
+        self.assertEqual(checked.returncode, 2, checked.stderr)
+        capture = self.stream(json.loads(checked.stdout)["id"], "--case", "large", "--name", "stdout")
+        self.assertEqual((capture.returncode, capture.stdout), (0, b"x" * 1024))
+        self.assertEqual(capture.stderr, b"boundscope: this capture was cut at its limit\n")
 
     def test_read_commands_never_create_a_store(self):
         for command in (["list-reports"], ["list-traces"], ["report", "0" * 32], ["trace", "0" * 32]):

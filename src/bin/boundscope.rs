@@ -142,9 +142,13 @@ fn stream(
         })
         .collect();
     match recorded.as_slice() {
-        [reference] => Ok(store
-            .read_stream(report_id, reference, 0, usize::MAX)?
-            .bytes),
+        [reference] => {
+            let page = store.read_stream(report_id, reference, 0, usize::MAX)?;
+            if page.truncated_capture {
+                diagnostic("boundscope: this capture was cut at its limit\n");
+            }
+            Ok(page.bytes)
+        }
         [] => Err(format!("report {report_id}: no such stream was recorded")),
         _ => Err(format!(
             "report {report_id}: several profiles recorded this stream; choose one with --profile"
@@ -239,17 +243,23 @@ fn main() {
         std::process::exit(error.exit_code());
     });
     let cancel = Arc::new(AtomicBool::new(false));
-    let signal = cancel.clone();
-    if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
-        diagnostic(&format!(
-            "boundscope: cannot install cancellation handler: {e}\n"
-        ));
-        std::process::exit(2);
+    // Read commands have no active process to cancel. Leave their signal
+    // handling alone so even a blocked write can be interrupted.
+    let executing = matches!(
+        args.command,
+        Action::Check { .. } | Action::Retest { .. } | Action::Analyze { .. }
+    );
+    if executing {
+        let signal = cancel.clone();
+        if let Err(e) = ctrlc::set_handler(move || signal.store(true, Ordering::Release)) {
+            diagnostic(&format!(
+                "boundscope: cannot install cancellation handler: {e}\n"
+            ));
+            std::process::exit(2);
+        }
     }
     let exit = match execute(args, &cancel) {
         Ok((printed, code)) => {
-            // The result of the work is already decided and saved. A reader
-            // that went away must not turn it into a crash or another code.
             let mut out = std::io::stdout().lock();
             let written = match printed {
                 Printed::Json(value) => {
@@ -266,6 +276,11 @@ fn main() {
                 diagnostic(&format!(
                     "boundscope: could not write the result to standard output: {error}\n"
                 ));
+                // Checks and retests have a saved verdict. For read-only
+                // commands the write itself is the entire result.
+                if !executing {
+                    std::process::exit(2);
+                }
             }
             code
         }

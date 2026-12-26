@@ -442,24 +442,97 @@ fn snapshot_tampering_and_path_escape_are_rejected() {
     assert!(fixture.try_check().is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_subreaper_reaps_orphans_in_the_finished_group() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
+    // Reproduce container PID 1 semantics in a separate process. The target
+    // also leaves a zombie so the test works without an external symbolizer.
+    let fixture = Fixture::new(
+        "#include <unistd.h>\nint main(void) { int pid = fork(); if (!pid) _exit(0); return pid < 0; }\n",
+        vec![case("orphan")],
+    );
+    let wrapper = fixture.dir.path().join("subreaper");
+    let source = fixture.write(
+        "subreaper.c",
+        r#"#include <sys/prctl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc < 2 || prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L)) return 3;
+    execv(argv[1], argv + 1);
+    return 4;
+}
+"#,
+    );
+    assert!(
+        std::process::Command::new(common::compiler())
+            .arg(source)
+            .arg("-o")
+            .arg(&wrapper)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = std::process::Command::new(wrapper)
+        .arg(env!("CARGO_BIN_EXE_boundscope"))
+        .arg("--config")
+        .arg(&fixture.config)
+        .arg("--store")
+        .arg(&fixture.store().root)
+        .args(["check", "test"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let summary: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(summary["outcome"], "no_errors_observed");
+    assert_eq!(summary["execution"], "complete");
+}
+
 #[test]
 fn invalid_definitions_cannot_start() {
+    if !require("clang-sanitizers", common::sanitizers()) {
+        return;
+    }
     let fixture = Fixture::new("int main(void) { return 0; }\n", vec![case("safe")]);
+    Catalog::load(&fixture.config).expect("the unmodified configuration must be valid");
     let original: Value = serde_json::from_slice(&fs::read(&fixture.config).unwrap()).unwrap();
     let invalid = [
-        ("cases", json!([])),
-        ("cases", json!([case("same"), case("same")])),
-        ("sources", json!(["main.c", "main.c"])),
-        ("extra", json!(true)),
-        ("limits", json!({"test_timeout_ms":0})),
-        ("limits", json!({"output_bytes":999999999})),
-        ("cases", json!([{"id":"nul","args":["a\u{0}b"]}])),
+        ("cases", json!([]), "requires 1–64 cases"),
+        (
+            "cases",
+            json!([case("same"), case("same")]),
+            "case IDs must be valid and unique",
+        ),
+        (
+            "sources",
+            json!(["main.c", "main.c"]),
+            "duplicate declared file: main.c",
+        ),
+        ("extra", json!(true), "unknown field `extra`"),
+        (
+            "limits",
+            json!({"test_timeout_ms":0}),
+            "limits require test_timeout_ms",
+        ),
+        (
+            "limits",
+            json!({"output_bytes":999999999}),
+            "output_bytes 1024–1048576",
+        ),
+        (
+            "cases",
+            json!([{"id":"nul","args":["a\u{0}b"]}]),
+            "contains a NUL argument",
+        ),
     ];
-    for (field, value) in invalid {
+    for (field, value, reason) in invalid {
         let mut document = original.clone();
         document["targets"][0][field] = value;
         fs::write(&fixture.config, serde_json::to_vec(&document).unwrap()).unwrap();
-        assert!(Catalog::load(&fixture.config).is_err(), "{field}");
+        let error = Catalog::load(&fixture.config).unwrap_err();
+        assert!(error.contains(reason), "{field}: {error}");
     }
     assert!(fixture.store().list(0).is_err());
     assert!(fixture.store().list(101).is_err());

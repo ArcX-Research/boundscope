@@ -86,8 +86,25 @@ struct ChildGroup {
 impl ChildGroup {
     fn has_members(&self) -> bool {
         let pid = self.child.id();
-        // Signal 0 queries group existence without sending a signal.
-        pid > 1 && pid <= i32::MAX as u32 && unsafe { libc::kill(-(pid as i32), 0) == 0 }
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return false;
+        }
+        let group = -(pid as i32);
+        // PID 1 and subreapers adopt orphaned symbolizers. A zombie still
+        // counts as a group member on Linux. Bound each batch so we keep
+        // polling cancellation and the deadline even with many descendants.
+        #[cfg(target_os = "linux")]
+        for _ in 0..1024 {
+            // SAFETY: only called after try_wait reaped the leader. A group
+            // less than -1 selects only our own children in this invocation's
+            // group. A null status pointer discards the unused exit status.
+            if unsafe { libc::waitpid(group, std::ptr::null_mut(), libc::WNOHANG) } <= 0 {
+                break;
+            }
+        }
+        // SAFETY: group is the negated process group ID of our child.
+        // Signal 0 only queries existence.
+        unsafe { libc::kill(group, 0) == 0 }
     }
 
     fn kill_group(&mut self) -> bool {
@@ -172,7 +189,7 @@ impl Finished {
                 exit_code: None,
                 signal: None,
                 duration_ms: 0,
-                captured_bytes: 0,
+                captured_bytes: message.len(),
                 output_truncated: false,
             },
             pid: None,
