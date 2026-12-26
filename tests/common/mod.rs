@@ -297,6 +297,12 @@ pub fn stderr(fixture: &Fixture, report: &Report, case_id: &str) -> String {
     text(stream(fixture, report, source, StreamName::Stderr))
 }
 
+/// What the sanitizers of a case of the first profile reported.
+pub fn sanitizer_log(fixture: &Fixture, report: &Report, case_id: &str) -> String {
+    let source = StreamSource::Case(case_id.into());
+    text(stream(fixture, report, source, StreamName::SanitizerLog))
+}
+
 /// Standard error of the target build of the first profile.
 pub fn build_stderr(fixture: &Fixture, report: &Report) -> String {
     text(stream(

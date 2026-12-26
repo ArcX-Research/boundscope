@@ -223,7 +223,8 @@ pub struct Frame {
     /// than one declared file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// Present only together with `file`.
+    /// Present only together with `file`. Absent for code the compiler
+    /// attributes to no line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,7 +448,9 @@ impl Finding {
         let frame = |frame: &Frame| {
             function(&frame.function)
                 && match (&frame.file, frame.scope) {
-                    (Some(path), FrameScope::Project) => file(path) && frame.line.is_some(),
+                    (Some(path), FrameScope::Project) => {
+                        file(path) && (frame.line.is_some() || frame.column.is_none())
+                    }
                     (None, _) => frame.line.is_none() && frame.column.is_none(),
                     (Some(_), FrameScope::OutsideProject) => false,
                 }
@@ -782,7 +785,7 @@ fn frame(line: &str, resolver: &Resolver, rejected: &mut BTreeSet<Field>) -> Opt
         match resolver.file(path) {
             Resolved::Declared(file) => {
                 frame.scope = FrameScope::Project;
-                (frame.file, frame.line, frame.column) = (Some(file), Some(line), column);
+                (frame.file, frame.line, frame.column) = (Some(file), line, column);
             }
             Resolved::Ambiguous => frame.scope = FrameScope::Project,
             Resolved::Undeclared => {
@@ -794,23 +797,35 @@ fn frame(line: &str, resolver: &Resolver, rejected: &mut BTreeSet<Field>) -> Opt
     Some(frame)
 }
 
-type Position<'a> = (&'a str, u32, Option<u32>);
+/// A printed source position: the path, and the line and column when the
+/// symbolizer knew them. Code the compiler attributes to no line is printed
+/// as a bare path, or with line 0.
+type Position<'a> = (&'a str, Option<u32>, Option<u32>);
 
-/// Split `function location`, where both parts may contain spaces.
+fn position(text: &str) -> Position<'_> {
+    match split_location(text) {
+        Some((path, line, column)) if line > 0 => (path, Some(line), column),
+        Some((path, ..)) => (path, None, None),
+        None => (text, None, None),
+    }
+}
+
+/// Split `function location`, where both parts may contain spaces and the
+/// location may lack a line.
 fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Position<'a>>) {
     let at_boundary = |at: usize| at == 0 || tail[..at].ends_with(' ');
     // A path below the snapshot, wherever its spaces are.
     if let Some(at) = tail.find(&resolver.prefix).filter(|at| at_boundary(*at)) {
-        if let Some(position) = split_location(&tail[at..]) {
-            return (&tail[..at], Some(position));
-        }
+        return (&tail[..at], Some(position(&tail[at..])));
     }
-    // A bare declared file name, which may contain spaces too.
+    // A bare declared file name, which may contain spaces too. Without a
+    // line it must follow a function, or a function named like a file would
+    // be taken for one.
     for (name, _) in &resolver.names {
         for (at, _) in tail.rmatch_indices(name.as_str()) {
-            let position = split_location(&tail[at..]);
-            if at_boundary(at) && position.is_some_and(|(path, ..)| path == name) {
-                return (&tail[..at], position);
+            let place = position(&tail[at..]);
+            if at_boundary(at) && place.0 == name && (place.1.is_some() || at > 0) {
+                return (&tail[..at], Some(place));
             }
         }
     }
@@ -820,14 +835,12 @@ fn split_frame<'a>(tail: &'a str, resolver: &Resolver) -> (&'a str, Option<Posit
         .map(|at| at + 1)
         .or(tail.starts_with('/').then_some(0))
     {
-        if let Some(position) = split_location(&tail[at..]) {
-            return (&tail[..at], Some(position));
-        }
+        return (&tail[..at], Some(position(&tail[at..])));
     }
     // A final `name:line` word.
     let at = tail.rfind(' ').map_or(0, |at| at + 1);
     match split_location(&tail[at..]) {
-        Some(position) => (&tail[..at], Some(position)),
+        Some(_) => (&tail[..at], Some(position(&tail[at..]))),
         None => (tail, None),
     }
 }
@@ -1659,6 +1672,7 @@ mod tests {
                 PathBuf::from("src/my file.c"),
                 PathBuf::from("src/util.c"),
                 PathBuf::from("lib/util.c"),
+                PathBuf::from("include/queue"),
             ],
         });
         let parsed = |line: &str| {
@@ -1713,6 +1727,73 @@ mod tests {
         assert_eq!(
             named("    #2 0x1 in g /store (old)/.evidence-1/project/src/../lib/util.c:4:1").1,
             Some("lib/util.c".into())
+        );
+        // Code the compiler attributes to no line: every symbolizer prints the
+        // file alone, or with line 0. The function is still the function.
+        for (line, file, scope) in [
+            (
+                "    #1 0x1 in main /store (old)/.evidence-1/project/src/my file.c",
+                Some("src/my file.c"),
+                Project,
+            ),
+            (
+                "    #1 0x1 in main my file.c",
+                Some("src/my file.c"),
+                Project,
+            ),
+            (
+                "    #1 0x1 in main /store (old)/.evidence-1/project/src/util.c:0",
+                Some("src/util.c"),
+                Project,
+            ),
+            (
+                "    #1 0x1 in main /store (old)/.evidence-1/project/src/util.c:0:0",
+                Some("src/util.c"),
+                Project,
+            ),
+            ("    #1 0x1 in main util.c", None, Project),
+            (
+                "    #1 0x1 in main /usr/include/stdio.h",
+                None,
+                OutsideProject,
+            ),
+            (
+                "    #1 0x1 in main /usr/include/c++/v1/string view",
+                None,
+                OutsideProject,
+            ),
+        ] {
+            assert_eq!(
+                named(line),
+                ("main".into(), file.map(String::from), None, None, scope),
+                "{line}"
+            );
+        }
+        // A function named like a declared file is a function; after another
+        // function, or with a line, the same word is the file.
+        assert_eq!(
+            named("    #1 0x1 in queue"),
+            ("queue".into(), None, None, None, OutsideProject)
+        );
+        assert_eq!(
+            named("    #1 0x1 in push queue"),
+            (
+                "push".into(),
+                Some("include/queue".into()),
+                None,
+                None,
+                Project
+            )
+        );
+        assert_eq!(
+            named("    #1 0x1 in queue queue:7"),
+            (
+                "queue".into(),
+                Some("include/queue".into()),
+                Some(7),
+                None,
+                Project
+            )
         );
         // A path inside the snapshot that is no declared file cannot come from
         // an honest build: it is dropped and the drop is recorded.
@@ -2034,7 +2115,7 @@ mod tests {
         let finding = one(fixture!("llvm-23-symbolizer/use-after-free"));
         finding.verify(&declared).unwrap();
         type Edit = fn(&mut Finding);
-        let edits: [(&str, Edit); 14] = [
+        let edits: [(&str, Edit); 15] = [
             ("kind", |f| f.kind = "resolved".into()),
             ("kind", |f| f.kind = "signed-integer-overflow".into()),
             ("kind", |f| f.kind = UNRECOGNIZED.into()),
@@ -2046,6 +2127,8 @@ mod tests {
             ("stack", |f| f.stack[0].file = Some("/etc/passwd".into())),
             ("stack", |f| f.stack[0].scope = FrameScope::OutsideProject),
             ("stack", |f| f.stack[2].line = Some(1)),
+            // A column needs a line.
+            ("stack", |f| f.stack[0].line = None),
             ("stack", |f| {
                 f.related[0].frames[1].function = Some("a b".into())
             }),
@@ -2071,6 +2154,11 @@ mod tests {
                 format!("saved finding is not valid: {what}")
             );
         }
+        // A project frame without a line is what compilers print for code
+        // they attribute to no line.
+        let mut lineless = finding.clone();
+        (lineless.stack[1].line, lineless.stack[1].column) = (None, None);
+        lineless.verify(&declared).unwrap();
         // A finding is tied to the files its target declares.
         assert!(finding.verify(&[PathBuf::from("other.c")]).is_err());
         // Unknown members and unknown words are refused when a finding is read.
