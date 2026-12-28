@@ -50,8 +50,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
+          test "$main_sha" = "$GITHUB_SHA"
+          test "$tag_sha" = "$GITHUB_SHA"
 
   minimum:
     name: Minimum Rust and release tooling
@@ -228,6 +230,7 @@ jobs:
           chmod +x "$dir/curl"
           PATH="$dir:$PATH" ASSETS="$PWD" BOUNDSCOPE_PREFIX="$dir" sh install.sh
           for program in boundscope boundscope-mcp; do
-            test "$("$dir/bin/$program" --version)" = "boundscope ${BOUNDSCOPE_TAG#v}"
+            reported=$("$dir/bin/$program" --version)
+            test "$reported" = "boundscope ${BOUNDSCOPE_TAG#v}"
             "$dir/bin/$program" --help
           done

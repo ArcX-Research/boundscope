@@ -53,8 +53,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
+          test "$main_sha" = "$GITHUB_SHA"
+          test "$tag_sha" = "$GITHUB_SHA"
       - name: Attest build provenance
         id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -110,8 +112,10 @@ jobs:
             assets+=("$bundle")
           done
           test "$GITHUB_REF" = "refs/tags/$TAG"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
+          test "$main_sha" = "$GITHUB_SHA"
+          test "$tag_sha" = "$GITHUB_SHA"
           docs="https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs"
           gh release create "$TAG" SHA256SUMS "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Boundscope $TAG" --generate-notes \
@@ -142,12 +146,17 @@ jobs:
           cd dist
           echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
           sha256sum --check --strict SHA256SUMS
-          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          test "$latest" = "$TAG"
           file=repos/asheux/homebrew-tap/contents/Formula/boundscope.rb
           current=$(gh api "${file%/*}" --jq '.[] | select(.name == "boundscope.rb") | .sha')
-          if [[ "$current" != "$(git hash-object boundscope.rb)" ]]; then
+          desired=$(git hash-object boundscope.rb)
+          test -n "$desired"
+          if [[ "$current" != "$desired" ]]; then
+            content=$(base64 -w0 boundscope.rb)
+            test -n "$content"
             args=()
             if [[ -n "$current" ]]; then args=(-f sha="$current"); fi
             gh api --method PUT "$file" "${args[@]}" -f message="chore(boundscope): update to $TAG" \
-              -f content="$(base64 -w0 boundscope.rb)" --silent
+              -f content="$content" --silent
           fi
