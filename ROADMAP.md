@@ -39,8 +39,10 @@
 Locally verified on macOS arm64 (Apple Clang 21 and Homebrew LLVM 23) and Linux
 arm64 (Clang 18). CLI, raw MCP, and the official MCP client cover execution,
 traces, cancellation, and linked retests. C++ builds use Clang's C++ driver mode
-so sanitizer runtimes are linked correctly. The [manual CI workflow](.github/workflows/ci.yml)
-also checks Ubuntu and macOS. Consult the run for the exact revision under review.
+so sanitizer runtimes are linked correctly. The [CI workflow](.github/workflows/ci.yml)
+checks Ubuntu and macOS on pull requests to `main` or `frontier`, pushes to
+`main` and manual runs. Consult the run for the exact revision under review.
+See the [testing guide](docs/development.md) and [release process](docs/release.md).
 
 ## 2. Existing project builds
 

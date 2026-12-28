@@ -1,7 +1,8 @@
 # Working on Boundscope
 
-Read [README.md](README.md) and [ROADMAP.md](ROADMAP.md) before changing behavior.
-Use the source and tests for implementation details.
+Read the [overview](README.md), [roadmap](ROADMAP.md) and relevant
+[guides](docs/README.md) before changing behavior. Use the source and tests
+for implementation details.
 
 - Keep the sanitizer engine shared between CLI and MCP.
 - Treat registered programs as local executable code, not sandboxed data.
@@ -35,8 +36,10 @@ Use the source and tests for implementation details.
 - Keep examples synthetic and preserve their deliberate faults. Use disposable
   copies and a dedicated store; do not inspect unrelated local reports.
 - Keep generated run data in target/, build/, or local/.
-- Keep user instructions in the README, with working examples and expected results.
-  Use "AI agent". Avoid documentation that restates the code.
+- Keep the README focused on the first check. Put detailed instructions in
+  [docs/](docs/README.md) and link each guide from the index. Include working
+  examples and expected results. Use "AI agent". Check links and try changed
+  examples on disposable copies. Avoid documentation that restates the code.
 - Keep reviewed README images in assets/. Keep image-authoring tools out of the
   project and its setup requirements.
 
