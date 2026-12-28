@@ -1,0 +1,224 @@
+name: Test and package
+
+on:
+  workflow_call:
+    inputs:
+      mac_arch:
+        type: string
+        default: arm64
+      full:
+        type: boolean
+        default: false
+    outputs:
+      tag:
+        value: ${{ jobs.plan.outputs.tag }}
+      publish:
+        value: ${{ jobs.plan.outputs.publish }}
+      manifest:
+        value: ${{ jobs.assemble.outputs.manifest }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.version.outputs.matrix }}
+      tag: ${{ steps.version.outputs.tag }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match tags to Cargo.toml and select native runners
+        id: version
+        env:
+          MAC_ARCH: ${{ inputs.mac_arch }}
+          FULL: ${{ inputs.full }}
+        run: |
+          flags=()
+          if [[ "$FULL" == true ]]; then flags+=(--full); fi
+          python3 .github/scripts/release.py plan --mac-arch "$MAC_ARCH" "${flags[@]}" >> "$GITHUB_OUTPUT"
+      - name: Require both main and the stable tag at this commit
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+
+  minimum:
+    name: Minimum Rust and release tooling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: '1.85.0'
+      - run: cargo check --locked --all-targets
+      - run: python3 tests/python/test_docs.py
+      - run: python3 tests/python/test_release.py
+      - run: python3 tests/python/test_install.py
+
+  dependencies:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Audit and record the RustSec database revision
+        run: |
+          trap 'git -C "$HOME/.cargo/advisory-db" log -1 --format="%H %cs"' EXIT
+          cargo audit --deny warnings
+
+  native:
+    name: ${{ matrix.target }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    timeout-minutes: 60
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      # A test that needs one of these fails instead of printing SKIPPED.
+      BOUNDSCOPE_REQUIRE: clang-sanitizers,clang-cxx
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install Linux Clang and sanitizer runtimes
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-rt-dev
+      - name: Record toolchains
+        run: |
+          uname -a
+          rustc --version
+          /usr/bin/clang --version
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: python tests/python/test_interfaces.py
+      - run: python -m pip install -r tests/python/requirements.txt
+      - run: python -m pip check
+      - run: python tests/agent_evals/run.py --all
+      - run: python tests/python/test_mcp_client.py
+      - name: Exercise large MCP responses with two clients
+        if: runner.os == 'Linux'
+        run: python tests/python/test_mcp_scale.py
+      - run: python tests/python/test_evidence.py
+      - run: python tests/python/test_attest.py
+      - name: Build, check native binaries and exercise the MCP bundle
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/builder --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          cargo build --locked --release
+          python tests/python/test_package.py
+          python .github/scripts/release.py stage "$TARGET" build/packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.full
+        with:
+          name: binary-${{ matrix.target }}
+          path: build/packages/
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    if: inputs.full
+    name: Check all artifacts and installers
+    needs: [plan, native, minimum, dependencies]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      manifest: ${{ steps.assemble.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: build/incoming
+      - name: Match every digest and generate the final manifest
+        id: assemble
+        run: |
+          digest=$(python3 .github/scripts/release.py assemble build/incoming build/dist)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          cd build/dist
+          ruby -c boundscope.rb
+          sh -n install.sh
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: build/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  wsl:
+    if: inputs.full
+    name: Windows with Ubuntu 24.04 on WSL 2 (x86_64)
+    needs: [plan, assemble]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          use-cache: 'false'
+          wsl-shell-user: tester
+      - name: Run the release installer against the local artifacts
+        shell: wsl-bash_Ubuntu-24.04 {0}
+        working-directory: dist
+        env:
+          WSLENV: BOUNDSCOPE_TAG:MANIFEST
+          BOUNDSCOPE_TAG: ${{ needs.plan.outputs.tag }}
+          MANIFEST: ${{ needs.assemble.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          # Redirect only the network fetches to this run's verified artifacts.
+          cat > "$dir/curl" <<'SH'
+          #!/bin/sh
+          set -eu
+          while [ "$1" != -o ]; do shift; done
+          test "$3" = "https://github.com/ArcX-Research/boundscope/releases/download/$BOUNDSCOPE_TAG/${3##*/}"
+          cp "$ASSETS/${3##*/}" "$2"
+          SH
+          chmod +x "$dir/curl"
+          PATH="$dir:$PATH" ASSETS="$PWD" BOUNDSCOPE_PREFIX="$dir" sh install.sh
+          for program in boundscope boundscope-mcp; do
+            test "$("$dir/bin/$program" --version)" = "boundscope ${BOUNDSCOPE_TAG#v}"
+            "$dir/bin/$program" --help
+          done

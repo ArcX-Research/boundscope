@@ -1,0 +1,147 @@
+# Manual runs and vX.Y.Z-rc.N produce the same packages without publishing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify.yml
+    with:
+      full: true
+
+  attest:
+    name: Attest the verified artifacts
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Bind provenance to all assets and the SPDX document to both binaries on all four targets
+        env:
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+        run: |
+          cd dist
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          sha256sum boundscope-{linux-{x86_64,aarch64},macos-{arm64,x86_64}} \
+            boundscope-mcp-{linux-{x86_64,aarch64},macos-{arm64,x86_64}} > ../binaries.sha256
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Attest the bill of materials
+        id: sbom
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: binaries.sha256
+          sbom-path: dist/boundscope.spdx.json
+      - name: Include both attestation bundles
+        env:
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM: ${{ steps.sbom.outputs.bundle-path }}
+        run: |
+          cp "$PROVENANCE" dist/boundscope-provenance.sigstore.json
+          cp "$SBOM" dist/boundscope-sbom.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the complete release
+    needs: [verify, attest]
+    if: needs.verify.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Recheck the assets, main and the tag before uploading
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+        run: |
+          cd dist
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          # Only upload the manifest's files and the two attestations.
+          mapfile -t assets < <(awk '{print $2}' SHA256SUMS)
+          test "${#assets[@]}" = 20
+          for bundle in boundscope-{provenance,sbom}.sigstore.json; do
+            test -s "$bundle"
+            assets+=("$bundle")
+          done
+          test "$GITHUB_REF" = "refs/tags/$TAG"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          docs="https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs"
+          gh release create "$TAG" SHA256SUMS "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Boundscope $TAG" --generate-notes \
+            --notes "[Install on macOS, Linux or WSL]($docs/install.md) · [Verify a download]($docs/release.md#verify-a-download) · [Connect an AI agent]($docs/connect.md)"
+
+  homebrew:
+    name: Update the optional Homebrew tap
+    needs: [verify, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Update only Formula/boundscope.rb
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::No tap token configured. The verified formula is available in the release."
+            exit 0
+          fi
+          cd dist
+          echo "$MANIFEST  SHA256SUMS" | sha256sum --check --strict
+          sha256sum --check --strict SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG"
+          file=repos/asheux/homebrew-tap/contents/Formula/boundscope.rb
+          current=$(gh api "${file%/*}" --jq '.[] | select(.name == "boundscope.rb") | .sha')
+          if [[ "$current" != "$(git hash-object boundscope.rb)" ]]; then
+            args=()
+            if [[ -n "$current" ]]; then args=(-f sha="$current"); fi
+            gh api --method PUT "$file" "${args[@]}" -f message="chore(boundscope): update to $TAG" \
+              -f content="$(base64 -w0 boundscope.rb)" --silent
+          fi
