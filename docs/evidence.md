@@ -46,6 +46,14 @@ instrument controls, the target build, cases, verification and publication.
 The trace records process facts. Read the report for findings and the
 comparison. A trace ending before publication cannot establish a clean run.
 
+## Upgrade from 0.1
+
+Keep your private store and [target configuration](targets.md#configure-a-target).
+Boundscope 0.2 reads saved v1 reports and traces alongside new runs without
+rewriting them. To compare a fix, run a fresh `check` on the original source
+before editing it. Use that v2 report ID for `retest`. A v1 report cannot
+serve as a retest baseline.
+
 ## Check and export evidence offline
 
 On the machine where you want to review the buffer example, use the saved

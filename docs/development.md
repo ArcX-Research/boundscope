@@ -74,8 +74,8 @@ name in place of `BRANCH`.
 gh workflow run ci.yml --ref BRANCH -f mac_arch=x86_64
 ```
 
-For pull requests targeting `main`, the [verification workflow](../.github/workflows/verify.yml)
-also exercises all four native packages and Ubuntu in WSL 2. Check the
+For pull requests to `main` or from a `release/` branch, the
+[verification workflow](../.github/workflows/verify.yml) also exercises all four native packages and Ubuntu in WSL 2. Check the
 results for the exact commit before merging. Report your local platform,
 toolchain, results and skipped checks separately.
 

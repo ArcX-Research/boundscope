@@ -50,13 +50,29 @@ Ubuntu 24.04. For a different Linux environment, build from source.
 | macOS, Apple silicon | `boundscope-macos-arm64` | `boundscope-mcp-macos-arm64` |
 | macOS, Intel | `boundscope-macos-x86_64` | `boundscope-mcp-macos-x86_64` |
 
-[Verify each download](release.md#verify-a-download). Install the two
-executables as `boundscope` and `boundscope-mcp` on your `PATH`. In the
-examples, omit `target/debug/` when you run the installed commands.
+[Verify each download](release.md#verify-a-download). To install both
+binaries in a directory you own, run the following from the download
+directory. Replace `linux-x86_64` with the suffix from your row above.
+These commands replace existing files of the same name.
+
+```sh
+platform=linux-x86_64
+mkdir -p "$HOME/.local/bin"
+install -m 755 "boundscope-$platform" "$HOME/.local/bin/boundscope"
+install -m 755 "boundscope-mcp-$platform" "$HOME/.local/bin/boundscope-mcp"
+export PATH="$HOME/.local/bin:$PATH"
+boundscope --version
+boundscope-mcp --version
+```
+
+Check that the two versions match. Omit `target/debug/` in the examples
+when you run the installed commands. If upgrading from 0.1, see
+[how to keep existing reports and retest a fix](evidence.md#upgrade-from-01).
 
 ### Linux and WSL
 
-Download `install.sh` from a published release. Each published
+For automatic installation, use `install.sh` from a published release.
+You need curl, awk, timeout, cmp and either sha256sum or shasum. Each published
 installer selects one version, checks both binaries against that release's
 `SHA256SUMS` and installs them in `$HOME/.local/bin` by default. The
 [source template](../install.sh) has no version assigned.

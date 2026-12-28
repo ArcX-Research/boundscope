@@ -81,9 +81,14 @@ jobs:
           toolchain: stable
       - run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Audit and record the RustSec database revision
+        env:
+          CARGO_HTTP_TIMEOUT: '120'
+          CARGO_TERM_COLOR: never
         run: |
           trap 'git -C "$HOME/.cargo/advisory-db" log -1 --format="%H %cs"' EXIT
-          cargo audit --deny warnings
+          cargo audit --deny warnings 2>&1 | tee "$RUNNER_TEMP/audit.log"
+          # cargo-audit can report incomplete registry checks with exit status zero.
+          if grep -q '^error:' "$RUNNER_TEMP/audit.log"; then exit 1; fi
 
   native:
     name: ${{ matrix.target }}
@@ -137,6 +142,10 @@ jobs:
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=/builder --remap-path-prefix=$GITHUB_WORKSPACE=/src"
           cargo build --locked --release
+          mkdir -p build
+          cp -R examples build/probe
+          target/release/boundscope --config build/probe/targets.json --store build/probe/reports doctor |
+            jq -e '.status == "verified"'
           python tests/python/test_package.py
           python .github/scripts/release.py stage "$TARGET" build/packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

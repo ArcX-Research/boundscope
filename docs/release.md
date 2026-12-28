@@ -62,7 +62,8 @@ and registry links inside them point at the future stable release.
 | `install.sh` and `boundscope.rb` | Pinned downloads for Linux including WSL, and macOS respectively |
 | `boundscope.spdx.json` and `LICENSE` | The full Cargo lockfile dependency graph, including build and target-specific crates, and the project license |
 
-Native runners build and test the binaries. Windows runs the Linux
+Native runners check the optimized CLI with `doctor` and launch the
+server extracted from the MCP bundle. Windows runs the Linux
 x86-64 installer against local copies of the assembled downloads on
 Ubuntu 24.04 in WSL 2 and runs both programs. This smoke test covers
 installation and startup. It does not run the sanitizer suite inside WSL.
@@ -88,7 +89,8 @@ git push origin refs/tags/v0.2.0
 ```
 
 The workflow checks the tag against the package version and checks both
-the tag and `main` before the build and again before publication. It adds
+the tag and `main` before the build, before attestation and before
+publication. It adds
 `boundscope-provenance.sigstore.json` and `boundscope-sbom.sigstore.json`
 to the verified packages. Check the published assets, [verify a download](#verify-a-download)
 and follow the [installation guide](install.md).

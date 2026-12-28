@@ -4,6 +4,8 @@ Find memory errors in C and C++ programs, save the evidence and retest
 a fix on the same inputs. Run Boundscope locally from a terminal or
 [connect an AI agent](docs/connect.md).
 
+[Install on macOS, Linux or WSL](docs/install.md) · [Guides](docs/README.md) · [Releases](https://github.com/ArcX-Research/boundscope/releases) · [CI](https://github.com/ArcX-Research/boundscope/actions/workflows/ci.yml)
+
 ```mermaid
 sequenceDiagram
     actor You
@@ -40,4 +42,4 @@ target/debug/boundscope --config build/readme-demo/targets.json \
 and `heap-buffer-overflow` in the JSON. Save its `id` to
 [fix the copy and retest](docs/start.md#writing-past-a-buffer).
 
-[Install](docs/install.md) · [All guides](docs/README.md) · [Check your code](docs/targets.md) · [Read a result](docs/results.md) · [Development](docs/development.md) · [MIT license](LICENSE)
+[Check your code](docs/targets.md) · [Read a result](docs/results.md) · [Development](docs/development.md) · [MIT license](LICENSE)

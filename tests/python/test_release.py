@@ -99,6 +99,13 @@ class ReleaseInventory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory"):
             self.assemble()
 
+    def test_arm_linux_binary_must_fit_the_installer_limit(self):
+        binary = self.incoming / "binary-linux-aarch64/boundscope-mcp-linux-aarch64"
+        with binary.open("wb") as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(ValueError, "invalid release file"):
+            self.assemble()
+
     def test_modified_binary(self):
         (self.sample / self.files[0]).write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):

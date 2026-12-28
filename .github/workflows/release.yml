@@ -49,6 +49,12 @@ jobs:
           sha256sum --check --strict SHA256SUMS
           sha256sum boundscope-{linux-{x86_64,aarch64},macos-{arm64,x86_64}} \
             boundscope-mcp-{linux-{x86_64,aarch64},macos-{arm64,x86_64}} > ../binaries.sha256
+      - name: Recheck both refs before publishing any attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
       - name: Attest build provenance
         id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -109,7 +115,7 @@ jobs:
           docs="https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs"
           gh release create "$TAG" SHA256SUMS "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Boundscope $TAG" --generate-notes \
-            --notes "[Install on macOS, Linux or WSL]($docs/install.md) · [Verify a download]($docs/release.md#verify-a-download) · [Connect an AI agent]($docs/connect.md)"
+            --notes "[Install on macOS, Linux or WSL]($docs/install.md) · [Verify a download]($docs/release.md#verify-a-download) · [Upgrade from 0.1]($docs/evidence.md#upgrade-from-01) · [Connect an AI agent]($docs/connect.md)"
 
   homebrew:
     name: Update the optional Homebrew tap

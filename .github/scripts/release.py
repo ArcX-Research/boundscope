@@ -20,7 +20,7 @@ REPO = "ArcX-Research/boundscope"
 TARGETS = {
     "linux-x86_64": "ubuntu-24.04",
     "linux-aarch64": "ubuntu-24.04-arm",
-    "macos-arm64": "macos-15",
+    "macos-arm64": "macos-26",
     "macos-x86_64": "macos-15-intel",
 }
 PROGRAMS = ("boundscope", "boundscope-mcp")
@@ -61,7 +61,9 @@ def inventory(directory, expected):
         raise ValueError(f"unexpected inventory in {directory}")
     for name in expected:
         path = directory / name
-        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 512 * 1024 * 1024:
+        # The Linux installer refuses binaries over 64 MiB on either CPU.
+        limit = 64 if name.startswith(("boundscope-linux-", "boundscope-mcp-linux-")) else 512
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit * 1024 * 1024:
             raise ValueError(f"invalid release file {name}")
 
 
