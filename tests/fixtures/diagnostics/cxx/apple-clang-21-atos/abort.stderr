@@ -1,0 +1,19 @@
+=================================================================
+==36160==ERROR: AddressSanitizer: ABRT on unknown address 0x000184cda5e8 (pc 0x000184cda5e8 bp 0x00016f893210 sp 0x00016f8931f0 T0)
+    #0 0x000184cda5e8 in __pthread_kill+0x8 (libsystem_kernel.dylib:arm64e+0x95e8)
+    #1 0x000184c1c640 in abort+0x90 (libsystem_c.dylib:arm64e+0x78640)
+    #2 0x00010056cb50 in main names.cpp:109
+    #3 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+==36160==Register values:
+ x[0] = 0x0000000000000000   x[1] = 0x0000000000000000   x[2] = 0x0000000000000000   x[3] = 0x0000000000000000  
+ x[4] = 0x000000702df31880   x[5] = 0x0000000000000000   x[6] = 0x000000016f098000   x[7] = 0x0000000000000001  
+ x[8] = 0x113e079860b30a78   x[9] = 0x113e07999042d7f8  x[10] = 0x000000702df32647  x[11] = 0x000000002df12647  
+x[12] = 0x000000002df12647  x[13] = 0x0000000000000000  x[14] = 0x0000000000000000  x[15] = 0x0000000000000000  
+x[16] = 0x0000000000000148  x[17] = 0x00000001f255b088  x[18] = 0x0000000000000000  x[19] = 0x0000000000000006  
+x[20] = 0x0000000000000103  x[21] = 0x00000001f0f1de60  x[22] = 0x00006020000000b0  x[23] = 0x0000000000000002  
+x[24] = 0x000000016f893b04  x[25] = 0x000000016f8934f0  x[26] = 0x00000001f0f1f670  x[27] = 0x0000000102bcd000  
+x[28] = 0x0000007000020000     fp = 0x000000016f893210     lr = 0x0000000184d158d8     sp = 0x000000016f8931f0  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT (libsystem_kernel.dylib:arm64e+0x95e8) in __pthread_kill+0x8
+==36160==ABORTING

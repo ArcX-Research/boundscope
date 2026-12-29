@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_shift_exponent.c:25:23: runtime error: shift exponent 32 is too large for 32-bit type 'int'
+    #0 0x000104ff4940 in main ubsan_shift_exponent.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-shift-exponent /fixture/lab/canaries/ubsan_shift_exponent.c:25:23 

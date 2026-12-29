@@ -1,0 +1,21 @@
+=================================================================
+==36105==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000 (pc 0x000000000000 bp 0x00016b9ff250 sp 0x00016b9ff240 T0)
+==36105==Hint: pc points to the zero page.
+==36105==The signal is caused by a READ memory access.
+==36105==Hint: address points to the zero page.
+    #0 0x000000000000  (<unknown module>)
+    #1 0x000104400f18 in main names.cpp:107
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+==36105==Register values:
+ x[0] = 0x0000000000000000   x[1] = 0x000000016b9ffafc   x[2] = 0x00000001044079c0   x[3] = 0x0000000000000000  
+ x[4] = 0x0000000000000003   x[5] = 0x0000000000000001   x[6] = 0x000000016b204000   x[7] = 0x0000000000000001  
+ x[8] = 0x0000000000000000   x[9] = 0x0000000000000000  x[10] = 0x0000000000000000  x[11] = 0x00000070208a0f39  
+x[12] = 0x0000000000000001  x[13] = 0x0000000000000002  x[14] = 0xf9f9f906f9f90200  x[15] = 0x00007fffffffffff  
+x[16] = 0x0000000104cc2a10  x[17] = 0x0000000104d58c18  x[18] = 0x0000000000000000  x[19] = 0x000000016b9ff260  
+x[20] = 0x0000000106ba5000  x[21] = 0x0000007020d94a00  x[22] = 0x00006020000000b0  x[23] = 0x0000000000000002  
+x[24] = 0x000000016b9ffafc  x[25] = 0x000000016b9ff4f0  x[26] = 0x00000001f0f1f670  x[27] = 0x0000000106ba5000  
+x[28] = 0x0000007000020000     fp = 0x000000016b9ff250     lr = 0x0000000104401708     sp = 0x000000016b9ff240  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV (<unknown module>) 
+==36105==ABORTING

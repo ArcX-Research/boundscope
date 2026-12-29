@@ -1,0 +1,9 @@
+/fixture/lab/canaries/ubsan_enum.cpp:28:17: runtime error: load of value 7, which is not a valid value for type 'volatile Color'
+==66697==WARNING: Can't read from symbolizer at fd 3
+==66697==WARNING: atos failed to symbolize address "0x10437caac"
+==66697==WARNING: Can't read from symbolizer at fd 3
+==66697==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x00010437caac in main+0x21c (/fixture/lab/build/llvm23/canary.ubsan.enum-O1/program:arm64+0x100000aac)
+    #1 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-enum-load /fixture/lab/canaries/ubsan_enum.cpp:28:17 

@@ -1,0 +1,21 @@
+=================================================================
+==51840==ERROR: AddressSanitizer: memcpy-param-overlap: memory ranges [0x603000001c64,0x603000001c74) and [0x603000001c60, 0x603000001c70) overlap
+    #0 0x000100f9afb0 in __asan_memcpy.cold.1+0x24 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x8efb0)
+    #1 0x000100f4aa6c in __asan_memcpy+0x1ec (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3ea6c)
+    #2 0x000100538974 in main asan_memcpy_overlap.c:27
+    #3 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x603000001c64 is located 4 bytes inside of 32-byte region [0x603000001c60,0x603000001c80)
+allocated by thread T0 here:
+    #0 0x000100f4d164 in malloc+0x78 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41164)
+    #1 0x00010053891c in main asan_memcpy_overlap.c:23
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x603000001c60 is located 0 bytes inside of 32-byte region [0x603000001c60,0x603000001c80)
+allocated by thread T0 here:
+    #0 0x000100f4d164 in malloc+0x78 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41164)
+    #1 0x00010053891c in main asan_memcpy_overlap.c:23
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: AddressSanitizer: memcpy-param-overlap asan_memcpy_overlap.c:27 in main
+==51840==ABORTING

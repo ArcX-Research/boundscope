@@ -1,0 +1,41 @@
+=================================================================
+==59610==ERROR: AddressSanitizer: global-buffer-overflow on address 0x000102dc0070 at pc 0x000102db8e0c bp 0x00016d0474b0 sp 0x00016d0474a8
+READ of size 4 at 0x000102dc0070 thread T0
+    #0 0x000102db8e08 in global_read /fixture/evidence staging/project/faults.c:39:12
+    #1 0x000102db8a3c in main /fixture/evidence staging/project/faults.c:89:24
+    #2 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+0x000102dc0070 is located 0 bytes after global variable 'table' defined in '/fixture/evidence staging/project/faults.c:12' (0x000102dc0060) of size 16
+SUMMARY: AddressSanitizer: global-buffer-overflow /fixture/evidence staging/project/faults.c:39:12 in global_read
+Shadow bytes around the buggy address:
+  0x000102dbfd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102dbfe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102dbfe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102dbff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102dbff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x000102dc0000: 00 00 00 00 00 00 00 00 00 00 00 00 00 00[f9]f9
+  0x000102dc0080: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x000102dc0100: 00 00 00 00 00 00 00 00 00 00 00 00 f9 f9 f9 f9
+  0x000102dc0180: f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9
+  0x000102dc0200: f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9
+  0x000102dc0280: f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9 f9
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==59610==ABORTING

@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_pointer_overflow.c:26:24: runtime error: addition of unsigned offset to 0x6020000000b0 overflowed to 0x6020000000af
+    #0 0x000102754958 in main ubsan_pointer_overflow.c:26
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: pointer-overflow /fixture/lab/canaries/ubsan_pointer_overflow.c:26:24 

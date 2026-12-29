@@ -1,0 +1,6 @@
+/fixture/lab/canaries/ubsan_missing_return.cpp:22:38: runtime error: execution reached the end of a value-returning function without returning a value
+    #0 0x000100404998 in classify(int) ubsan_missing_return.cpp:23
+    #1 0x000100404930 in main ubsan_missing_return.cpp:30
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: missing-return /fixture/lab/canaries/ubsan_missing_return.cpp:22:38 

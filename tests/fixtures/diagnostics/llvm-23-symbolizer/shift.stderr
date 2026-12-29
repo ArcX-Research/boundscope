@@ -1,0 +1,6 @@
+/fixture/evidence staging/project/faults.c:59:18: runtime error: shift exponent 40 is too large for 32-bit type 'int'
+    #0 0x000104d3cf54 in shift_left /fixture/evidence staging/project/faults.c:59:18
+    #1 0x000104d3ca5c in main /fixture/evidence staging/project/faults.c:97:24
+    #2 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: invalid-shift-exponent /fixture/evidence staging/project/faults.c:59:18 

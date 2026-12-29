@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_bounds.c:25:17: runtime error: index 4 out of bounds for type 'volatile int[4]'
+    #0 0x00010286ca00 in main ubsan_bounds.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: out-of-bounds-index /fixture/lab/canaries/ubsan_bounds.c:25:17 

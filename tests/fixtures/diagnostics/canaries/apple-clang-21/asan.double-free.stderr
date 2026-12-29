@@ -1,0 +1,21 @@
+=================================================================
+==44934==ERROR: AddressSanitizer: attempting double-free on 0x6020000000b0 in thread T0:
+    #0 0x000103759258 in free+0x7c (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41258)
+    #1 0x000102f7c9b0 in release asan_double_free.c:22
+    #2 0x000102f7c94c in main asan_double_free.c:30
+    #3 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x6020000000b0 is located 0 bytes inside of 16-byte region [0x6020000000b0,0x6020000000c0)
+freed by thread T0 here:
+    #0 0x000103759258 in free+0x7c (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41258)
+    #1 0x000102f7c9b0 in release asan_double_free.c:22
+    #2 0x000102f7c924 in main asan_double_free.c:29
+    #3 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+previously allocated by thread T0 here:
+    #0 0x000103759164 in malloc+0x78 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x41164)
+    #1 0x000102f7c914 in main asan_double_free.c:27
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: AddressSanitizer: double-free asan_double_free.c:22 in release
+==44934==ABORTING

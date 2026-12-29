@@ -1,0 +1,8 @@
+/fixture/lab/canaries/ubsan_misaligned.c:25:5: runtime error: store to misaligned address 0x000103970021 for type 'int', which requires 4 byte alignment
+0x000103970021: note: pointer points here
+ 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  00 80 96 03 01
+              ^ 
+    #0 0x000102144a5c in main ubsan_misaligned.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: misaligned-pointer-use /fixture/lab/canaries/ubsan_misaligned.c:25:5 

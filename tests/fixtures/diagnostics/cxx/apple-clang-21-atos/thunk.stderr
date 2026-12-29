@@ -1,0 +1,47 @@
+=================================================================
+==35759==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x6020000000c0 at pc 0x0001049a1958 bp 0x00016b45f210 sp 0x00016b45f208
+READ of size 4 at 0x6020000000c0 thread T0
+    #0 0x0001049a1954 in non-virtual thunk to (anonymous namespace)::Both::last(int const*) names.cpp
+    #1 0x0001049a11c4 in last_of((anonymous namespace)::Counter*, int const*) names.cpp:72
+    #2 0x0001049a0b7c in main names.cpp:88
+    #3 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+0x6020000000c0 is located 0 bytes after 16-byte region [0x6020000000b0,0x6020000000c0)
+allocated by thread T0 here:
+    #0 0x0001050e0068 in _Znam+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x50068)
+    #1 0x0001049a0a74 in main names.cpp:85
+    #2 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: AddressSanitizer: heap-buffer-overflow names.cpp in non-virtual thunk to (anonymous namespace)::Both::last(int const*)
+Shadow bytes around the buggy address:
+  0x601ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x601fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x602000000000: fa fa fd fa fa fa fd fd fa fa fd fd fa fa 02 fa
+=>0x602000000080: fa fa 00 00 fa fa 00 00[fa]fa fa fa fa fa fa fa
+  0x602000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x602000000300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==35759==ABORTING

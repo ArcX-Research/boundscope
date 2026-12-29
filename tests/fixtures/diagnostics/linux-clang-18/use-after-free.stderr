@@ -1,0 +1,58 @@
+=================================================================
+==31==ERROR: AddressSanitizer: heap-use-after-free on address 0x502000000010 at pc 0xaaaae44f0d50 bp 0xfffff6dd41e0 sp 0xfffff6dd41d8
+READ of size 4 at 0x502000000010 thread T0
+    #0 0xaaaae44f0d4c in read_after_free /fixture/evidence staging/project/faults.c:23:12
+    #1 0xaaaae44f0b68 in main /fixture/evidence staging/project/faults.c:82:24
+    #2 0xffff91d284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffff91d28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaae441452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+0x502000000010 is located 0 bytes inside of 16-byte region [0x502000000010,0x502000000020)
+freed by thread T0 here:
+    #0 0xaaaae44b2ea8 in free (/fixture/work/program+0xd2ea8) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+    #1 0xaaaae44f0d00 in release /fixture/evidence staging/project/faults.c:27:5
+    #2 0xaaaae44f0b60 in main /fixture/evidence staging/project/faults.c:81:9
+    #3 0xffff91d284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xffff91d28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #5 0xaaaae441452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+previously allocated by thread T0 here:
+    #0 0xaaaae44b3144 in malloc (/fixture/work/program+0xd3144) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+    #1 0xaaaae44f09dc in main /fixture/evidence staging/project/faults.c:73:43
+    #2 0xffff91d284c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffff91d28594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaae441452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+SUMMARY: AddressSanitizer: heap-use-after-free /fixture/evidence staging/project/faults.c:23:12 in read_after_free
+Shadow bytes around the buggy address:
+  0x501ffffffd80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501ffffffe80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff00: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  0x501fffffff80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+=>0x502000000000: fa fa[fd]fd fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000080: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000100: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000180: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000200: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x502000000280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==31==ABORTING

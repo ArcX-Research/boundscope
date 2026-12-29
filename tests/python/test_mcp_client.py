@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import Client, ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 REPO = Path(__file__).resolve().parents[2]
@@ -31,6 +31,13 @@ async def main():
         config_path.write_text(json.dumps(config))
         store = root / "reports"
         params = StdioServerParameters(command=str(binary), args=["--config", str(config_path), "--store", str(store)])
+        async with Client(params, read_timeout_seconds=60) as client:
+            assert client.protocol_version == "2026-07-28", client.protocol_version
+            discovery = await client.list_tools()
+            assert all(tool.output_schema is not None for tool in discovery.tools)
+            answer = await client.call_tool("list_targets", {})
+            assert answer.structured_content["targets"][0]["id"] == "buffer"
+            print("PASS official MCP client discovery and structured results over 2026-07-28")
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 initialized = await session.initialize()
@@ -40,14 +47,31 @@ async def main():
                 targets = await session.call_tool("list_targets", {})
                 assert not targets.is_error
                 assert targets.structured_content["targets"][0]["id"] == "buffer"
-                result = await session.call_tool("run_checks", {"target": "buffer"}, read_timeout_seconds=60)
+                progress = []
+                async def on_progress(value, total, message):
+                    progress.append((value, total, message))
+                result = await session.call_tool("run_checks", {"target": "buffer"}, read_timeout_seconds=60, progress_callback=on_progress)
+                assert progress == [(0, None, "Memory check started")], progress
                 assert not result.is_error, result
                 baseline = result.structured_content
                 assert baseline["outcome"] == "findings_observed", baseline
-                assert baseline["cases"][0]["findings"][0]["kind"] == "heap-buffer-overflow"
-                inspected = await session.call_tool("get_report", {"report_id": baseline["id"]})
+                assert baseline["findings"][0]["kind"] == "heap-buffer-overflow", baseline
+                assert baseline["findings"][0]["cases"] == ["boundary"], baseline
+                assert baseline["findings"][0]["finding_id"] == "F1"
+                finding = await session.call_tool("get_report", {"report_id": baseline["id"], "finding_id":"F1"})
+                assert finding.structured_content["findings"] == baseline["findings"]
+                absent = await session.call_tool("get_report", {"report_id": baseline["id"], "finding_id":"F2"})
+                assert absent.is_error
+                assert baseline["profiles"][0]["controls"] == "verified", baseline
+                assert baseline["profiles"][0]["cases"][0]["status"] == "sanitizer_error", baseline
+                inspected = await session.call_tool("get_report", {"report_id": baseline["id"], "detail": "full"})
                 assert not inspected.is_error
-                assert "AddressSanitizer" in inspected.structured_content["cases"][0]["process"]["stderr"]
+                saved_case = inspected.structured_content["evidence"]["profiles"][0]["cases"][0]
+                assert saved_case["findings"][0]["sanitizer"] == "AddressSanitizer", saved_case
+                # Output is referenced by size and digest; its text is not in any result.
+                assert set(saved_case["process"]) == {"termination", "exit_code", "signal", "duration_ms", "captured_bytes", "output_truncated"}, saved_case
+                assert sum(stream["bytes"] for stream in saved_case["streams"].values()) > 0, saved_case
+                assert "is located" not in json.dumps(inspected.structured_content)
                 traced = await session.call_tool("get_trace", {"trace_id": baseline["trace_id"]})
                 assert not traced.is_error, traced
                 assert traced.structured_content["state"] == "report_saved"

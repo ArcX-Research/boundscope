@@ -1,0 +1,14 @@
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==63==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000010 (pc 0xaaaad4010f60 bp 0xfffff040bf10 sp 0xfffff040bf10 T0)
+==63==The signal is caused by a READ memory access.
+==63==Hint: address points to the zero page.
+    #0 0xaaaad4010f60 in wild_read /fixture/evidence staging/project/faults.c:44:12
+    #1 0xaaaad4010b9c in main /fixture/evidence staging/project/faults.c:91:24
+    #2 0xffffb8b984c0  (/lib/aarch64-linux-gnu/libc.so.6+0x284c0) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #3 0xffffb8b98594 in __libc_start_main (/lib/aarch64-linux-gnu/libc.so.6+0x28594) (BuildId: 0f82d833403c73cb29adca1850b699ffaab138dc)
+    #4 0xaaaad3f3452c in _start (/fixture/work/program+0x3452c) (BuildId: 9d7ea3771750271be3a6af109d99b75188f7764f)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV /fixture/evidence staging/project/faults.c:44:12 in wild_read
+==63==ABORTING

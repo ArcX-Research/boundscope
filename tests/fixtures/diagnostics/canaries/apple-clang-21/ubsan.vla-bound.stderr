@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_vla_bound.c:25:16: runtime error: variable length array bound evaluates to non-positive value 0
+    #0 0x000102b4c934 in main ubsan_vla_bound.c:25
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: non-positive-vla-index /fixture/lab/canaries/ubsan_vla_bound.c:25:16 

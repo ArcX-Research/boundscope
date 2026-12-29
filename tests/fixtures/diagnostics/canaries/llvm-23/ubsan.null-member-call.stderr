@@ -1,0 +1,9 @@
+/fixture/lab/canaries/ubsan_null_member.cpp:26:23: runtime error: member call on null pointer of type 'Node'
+==63781==WARNING: Can't read from symbolizer at fd 3
+==63781==WARNING: atos failed to symbolize address "0x100db4a50"
+==63781==WARNING: Can't read from symbolizer at fd 3
+==63781==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x000100db4a50 in main+0x1c0 (/fixture/lab/build/llvm23/canary.ubsan.null-member-call-O1/program:arm64+0x100000a50)
+    #1 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: null-pointer-use /fixture/lab/canaries/ubsan_null_member.cpp:26:23 

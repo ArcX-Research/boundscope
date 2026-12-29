@@ -1,0 +1,29 @@
+=================================================================
+==56238==ERROR: AddressSanitizer: alloc-dealloc-mismatch (operator new [] vs free) on 0x6020000000b0
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x100c3092c"
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x0001010e94fc in free+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64+0x554fc)
+    #1 0x000100c3092c in main+0x9c (/fixture/lab/build/llvm23/canary.asan.alloc-dealloc-mismatch-O1/program:arm64+0x10000092c)
+    #2 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+0x6020000000b0 is located 0 bytes inside of 16-byte region [0x6020000000b0,0x6020000000c0)
+allocated by thread T0 here:
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x1010f9570"
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x100c308f8"
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x184957dfc"
+    #0 0x0001010f9570 in _Znam+0x6c (/opt/homebrew/Cellar/llvm/23.1.3_1/lib/clang/23/lib/darwin/libclang_rt.asan_osx_dynamic.dylib:arm64+0x65570)
+    #1 0x000100c308f8 in main+0x68 (/fixture/lab/build/llvm23/canary.asan.alloc-dealloc-mismatch-O1/program:arm64+0x1000008f8)
+    #2 0x000184957dfc in start+0x1b4c (/usr/lib/dyld:arm64e+0x1fdfc)
+
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x1010e94fc"
+==56238==WARNING: Can't read from symbolizer at fd 3
+==56238==WARNING: atos failed to symbolize address "0x100c3092c"
+SUMMARY: AddressSanitizer: alloc-dealloc-mismatch (/fixture/lab/build/llvm23/canary.asan.alloc-dealloc-mismatch-O1/program:arm64+0x10000092c) in main+0x9c
+==56238==HINT: if you don't care about these errors you may set ASAN_OPTIONS=alloc_dealloc_mismatch=0
+==56238==ABORTING

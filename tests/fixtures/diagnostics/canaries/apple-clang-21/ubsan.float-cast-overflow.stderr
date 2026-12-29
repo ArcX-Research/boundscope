@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_float_cast.c:24:18: runtime error: 1e+10 is outside the range of representable values of type 'int'
+    #0 0x000104678958 in main ubsan_float_cast.c:24
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: float-cast-overflow /fixture/lab/canaries/ubsan_float_cast.c:24:18 

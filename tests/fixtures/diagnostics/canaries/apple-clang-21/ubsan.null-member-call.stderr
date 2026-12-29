@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_null_member.cpp:26:23: runtime error: member call on null pointer of type 'Node'
+    #0 0x000104cacaa4 in main ubsan_null_member.cpp:26
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: null-pointer-use /fixture/lab/canaries/ubsan_null_member.cpp:26:23 

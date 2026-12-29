@@ -1,0 +1,5 @@
+/fixture/lab/canaries/ubsan_unreachable.c:24:18: runtime error: execution reached an unreachable program point
+    #0 0x0001022208c8 in main ubsan_unreachable.c:24
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: unreachable-call /fixture/lab/canaries/ubsan_unreachable.c:24:18 

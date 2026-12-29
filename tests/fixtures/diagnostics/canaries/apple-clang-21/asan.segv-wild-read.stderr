@@ -1,0 +1,20 @@
+AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==49862==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000010 (pc 0x0001043e89f4 bp 0x00016ba171c0 sp 0x00016ba17140 T0)
+==49862==The signal is caused by a READ memory access.
+==49862==Hint: address points to the zero page.
+    #0 0x0001043e89f4 in main asan_wild_read.c:27
+    #1 0x000184957dfc in start+0x1b4c (dyld:arm64e+0x1fdfc)
+
+==49862==Register values:
+ x[0] = 0x0000000000000010   x[1] = 0x000000016ba17a1f   x[2] = 0x00000001043e8c00   x[3] = 0x0000000000000000  
+ x[4] = 0x0000000000000001   x[5] = 0x0000000000000010   x[6] = 0x0000000000000063   x[7] = 0x0000000000000000  
+ x[8] = 0x0000000000000000   x[9] = 0x0000000000000003  x[10] = 0x000000702089d180  x[11] = 0x000000002087d180  
+x[12] = 0x000000002087d180  x[13] = 0x0000000000000006  x[14] = 0xf9060000f9f9f906  x[15] = 0x0000000000000000  
+x[16] = 0x0000000104a36a10  x[17] = 0x0000000104accc18  x[18] = 0x0000000000000000  x[19] = 0x000000016ba17140  
+x[20] = 0x0000000106519000  x[21] = 0x0000000000000010  x[22] = 0x0000000000000003  x[23] = 0x00000001043e8c20  
+x[24] = 0x0000000106519000  x[25] = 0x0000007000020000  x[26] = 0x0000007020cc3200  x[27] = 0x0000000000000000  
+x[28] = 0x0000000000000000     fp = 0x000000016ba171c0     lr = 0x00000001043e89d8     sp = 0x000000016ba17140  
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: SEGV asan_wild_read.c:27 in main
+==49862==ABORTING

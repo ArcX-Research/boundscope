@@ -1,0 +1,174 @@
+{
+  "schema": "boundscope.report.v1",
+  "id": "fb0893507c4b2cb1b1f39bb3c1f380ee",
+  "trace_id": "fb0893507c4b2cb1b1f39bb3c1f380ee",
+  "created_unix_ms": 1798145704073,
+  "tool_version": "0.1.0",
+  "os": "linux",
+  "architecture": "aarch64",
+  "target": {
+    "id": "buffer-demo",
+    "root": "/tmp/fixture",
+    "language": "c",
+    "sources": [
+      "buffer.c"
+    ],
+    "headers": [],
+    "include_dirs": [],
+    "cases": [
+      {
+        "id": "within-bounds",
+        "args": [
+          "3"
+        ],
+        "stdin": ""
+      },
+      {
+        "id": "boundary",
+        "args": [
+          "4"
+        ],
+        "stdin": ""
+      }
+    ],
+    "limits": {
+      "build_timeout_ms": 30000,
+      "test_timeout_ms": 5000,
+      "output_bytes": 65536
+    }
+  },
+  "compiler": {
+    "path": "/usr/bin/clang",
+    "sha256": "6d99f6207153b8b2063ace5d2a6177debaf6a6b6f31649e03afac07b98ba0b4d",
+    "version": "Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: aarch64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /usr/bin"
+  },
+  "configuration_sha256": "d7b0c54bc05d26ca8b02d25b2157241e61b369bb8cd2b796bcba9289373a4069",
+  "instrumentation_arguments": [
+    "--driver-mode=gcc",
+    "-x",
+    "c",
+    "-std=c11",
+    "-O1",
+    "-g",
+    "-fno-omit-frame-pointer",
+    "-fno-optimize-sibling-calls",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-fno-common",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic"
+  ],
+  "runtime_options": {
+    "ASAN_OPTIONS": "halt_on_error=1:abort_on_error=0:detect_leaks=0",
+    "LANG": "C",
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+  },
+  "files": [
+    {
+      "path": "project/buffer.c",
+      "sha256": "c6826b79e25f2bfd7f9d639b1b87e5fea785cb15b5d95828a636146e4fcc0958",
+      "bytes": 514
+    },
+    {
+      "path": "inputs/within-bounds.stdin",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "inputs/boundary.stdin",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    }
+  ],
+  "build_arguments": [
+    "--driver-mode=gcc",
+    "-x",
+    "c",
+    "-std=c11",
+    "-O1",
+    "-g",
+    "-fno-omit-frame-pointer",
+    "-fno-optimize-sibling-calls",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+    "-fno-common",
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "/tmp/fixture/store/.evidence-n6pqwM/project/buffer.c",
+    "-o",
+    "/tmp/fixture/store/.work-0hPMYx/program"
+  ],
+  "source_snapshot_at_execution": "/tmp/fixture/store/.evidence-n6pqwM/project",
+  "build": {
+    "termination": "exited",
+    "exit_code": 0,
+    "signal": null,
+    "duration_ms": 71,
+    "stdout": "",
+    "stderr": "",
+    "captured_bytes": 0,
+    "output_truncated": false
+  },
+  "cases": [
+    {
+      "id": "within-bounds",
+      "status": "no_error_observed",
+      "findings": [],
+      "process": {
+        "termination": "exited",
+        "exit_code": 0,
+        "signal": null,
+        "duration_ms": 5,
+        "stdout": "case finished\n",
+        "stderr": "",
+        "captured_bytes": 14,
+        "output_truncated": false
+      }
+    },
+    {
+      "id": "boundary",
+      "status": "no_error_observed",
+      "findings": [],
+      "process": {
+        "termination": "exited",
+        "exit_code": 0,
+        "signal": null,
+        "duration_ms": 5,
+        "stdout": "case finished\n",
+        "stderr": "",
+        "captured_bytes": 14,
+        "output_truncated": false
+      }
+    }
+  ],
+  "outcome": "no_errors_observed",
+  "execution": "complete",
+  "comparison": {
+    "baseline_report_id": "7db2bd171aaf8ec68493eb21eb989bfc",
+    "cases": [
+      {
+        "case_id": "within-bounds",
+        "earlier": "no_error_observed",
+        "current": "no_error_observed",
+        "observation": "no diagnostic observed in either execution"
+      },
+      {
+        "case_id": "boundary",
+        "earlier": "sanitizer_error",
+        "current": "no_error_observed",
+        "observation": "earlier diagnostic not observed in this retest"
+      }
+    ]
+  },
+  "limitations": [
+    "Only declared inputs and instrumented code were exercised; no path-coverage claim.",
+    "Leak detection, thread checking, fuzzing and static analysis were not performed.",
+    "Local execution uses your permissions; process limits are not an OS sandbox.",
+    "Compiler fingerprint identifies the driver, not every system header, library or toolchain component.",
+    "Logs are size-bounded and decoded as UTF-8 with replacement for invalid bytes."
+  ]
+}

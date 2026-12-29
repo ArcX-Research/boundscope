@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Boundscope memory check statement v1",
+  "description": "The decoded in-toto statement in a Boundscope DSSE envelope. Use verify-attestation to check the signature and match every field to the saved evidence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["_type", "subject", "predicateType", "predicate"],
+  "properties": {
+    "_type": {"const": "https://in-toto.io/Statement/v1"},
+    "predicateType": {"const": "https://github.com/ArcX-Research/boundscope/spec/memory-check/v1"},
+    "subject": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 2049,
+      "prefixItems": [{
+        "$ref": "#/$defs/subject",
+        "properties": {"name": {"const": "report.json"}}
+      }],
+      "items": {
+        "$ref": "#/$defs/subject",
+        "properties": {
+          "name": {
+            "pattern": "^(project|controls|inputs|streams)/[^/]",
+            "not": {"pattern": "(^|/)\\.\\.(/|$)|\\u0000"}
+          }
+        }
+      }
+    },
+    "predicate": {"$ref": "#/$defs/predicate"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "reportId": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
+    "profileName": {"enum": ["asan-ubsan", "tsan", "msan", "coverage"]},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "digest"],
+      "properties": {
+        "name": {"type": "string", "maxLength": 1024},
+        "digest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256"],
+          "properties": {"sha256": {"$ref": "#/$defs/sha256"}}
+        }
+      }
+    },
+    "predicate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "report_id", "definition_sha256", "baseline_report_id", "target", "outcome",
+        "execution", "compiler", "tools", "profiles", "isolation", "limitations"
+      ],
+      "properties": {
+        "report_id": {"$ref": "#/$defs/reportId"},
+        "definition_sha256": {"$ref": "#/$defs/sha256"},
+        "baseline_report_id": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/reportId"}]},
+        "target": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "outcome": {"enum": ["no_errors_observed", "findings_observed", "incomplete"]},
+        "execution": {"enum": ["complete", "incomplete", "cancelled"]},
+        "compiler": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sha256", "driver_sha256", "target"],
+          "properties": {
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "driver_sha256": {"$ref": "#/$defs/sha256"},
+            "target": {"type": "string", "pattern": "^[A-Za-z0-9._+-]{1,128}$"}
+          }
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sha256"],
+            "properties": {
+              "name": {"enum": ["llvm-symbolizer", "llvm-profdata", "llvm-cov", "clang-tidy", "cbmc"]},
+              "sha256": {"$ref": "#/$defs/sha256"}
+            }
+          }
+        },
+        "profiles": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {"$ref": "#/$defs/profile"}
+        },
+        "isolation": {"$ref": "#/$defs/isolation"},
+        "limitations": {
+          "type": "array",
+          "minItems": 8,
+          "maxItems": 13,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/limitation"}
+        }
+      },
+      "if": {"properties": {"execution": {"const": "complete"}}},
+      "then": {"properties": {"outcome": {"not": {"const": "incomplete"}}}},
+      "else": {"properties": {"outcome": {"not": {"const": "no_errors_observed"}}}}
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile", "status", "controls", "cases_planned", "cases_executed"],
+      "properties": {
+        "profile": {"$ref": "#/$defs/profileName"},
+        "status": {"enum": ["complete", "incomplete", "unsupported", "instrument_unverified", "not_run"]},
+        "controls": {"enum": ["verified", "failed", null]},
+        "cases_planned": {"type": "integer", "minimum": 1, "maximum": 64},
+        "cases_executed": {"type": "integer", "minimum": 0, "maximum": 64}
+      },
+      "oneOf": [
+        {"properties": {"status": {"enum": ["complete", "incomplete"]}, "controls": {"const": "verified"}}},
+        {"properties": {"status": {"const": "instrument_unverified"}, "controls": {"const": "failed"}}},
+        {"properties": {
+          "status": {"enum": ["unsupported", "not_run"]},
+          "controls": {"type": "null"},
+          "cases_executed": {"const": 0}
+        }}
+      ]
+    },
+    "isolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy", "backend", "verified"],
+      "properties": {
+        "policy": {"enum": ["off", "auto"]},
+        "backend": {"const": "none"},
+        "verified": {"const": false},
+        "detail": {"const": "no_backend"}
+      },
+      "if": {"properties": {"policy": {"const": "auto"}}},
+      "then": {"required": ["detail"]},
+      "else": {"not": {"required": ["detail"]}}
+    },
+    "limitation": {
+      "type": "object",
+      "required": ["code"],
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {"enum": [
+              "declared_inputs_only", "leaks_not_checked", "data_races_not_checked",
+              "uninitialized_reads_not_checked", "not_sandboxed", "isolation_unavailable",
+              "toolchain_identity_partial", "output_bounded", "report_channel_not_isolated",
+              "source_can_disable_instruments"
+            ]}
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["profile"],
+          "properties": {
+            "code": {"enum": ["profile_unsupported", "controls_failed", "profile_not_run", "controls_are_spot_checks"]},
+            "profile": {"$ref": "#/$defs/profileName"}
+          }
+        }
+      ]
+    }
+  }
+}

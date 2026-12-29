@@ -1,0 +1,6 @@
+/fixture/evidence staging/project/faults.c:64:12: runtime error: index 4 out of bounds for type 'int[4]'
+    #0 0x000102b60fd4 in index_table /fixture/evidence staging/project/faults.c:64:12
+    #1 0x000102b60a64 in main /fixture/evidence staging/project/faults.c:99:24
+    #2 0x000184957dfc in start (/usr/lib/dyld:arm64e+0x1fdfc)
+
+SUMMARY: UndefinedBehaviorSanitizer: out-of-bounds-index /fixture/evidence staging/project/faults.c:64:12 
