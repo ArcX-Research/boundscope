@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1110" height="844" viewBox="0 0 1110 844"
+     role="img" aria-labelledby="title description">
+  <title id="title">A complete check can find a memory error</title>
+  <desc id="description">Recorded Boundscope 0.2.0 check of buffer-demo on macOS arm64.
+    After verifying the sanitizer controls and building the target, Boundscope
+    recorded no error at index 3 and an AddressSanitizer finding at index 4.
+    A separate retest after the edit linked back to the original report.
+    Neither case produced a diagnostic in the retest.</desc>
+  <defs>
+    <style>
+      text { text-anchor: middle; fill: #1a2436; font: 17px Arial, Helvetica, sans-serif; }
+      .title { font-size: 26px; font-weight: bold; }
+      .subtitle { fill: #576378; font-size: 16px; }
+      .label { font-size: 17px; font-weight: bold; }
+      .code { font: 16px "Liberation Mono", Menlo, monospace; }
+      .step { fill: #f0f5fc; stroke: #4d70a6; }
+      .quiet { fill: #ebf7f0; stroke: #217559; }
+      .finding { fill: #fff0f2; stroke: #b83d52; }
+      .flow { fill: none; stroke: #576378; stroke-width: 1.8; marker-end: url(#arrow); }
+    </style>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0 0 L8 3 L0 6 L1.5 3 Z" fill="#576378"/>
+    </marker>
+    <marker id="detail" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+      <path d="M0 0 L8 3 L0 6 L1.5 3 Z" fill="#b83d52"/>
+    </marker>
+  </defs>
+  <rect width="1110" height="844" fill="white"/>
+  <text class="title" x="555" y="40">A complete check can find a memory error</text>
+  <text class="subtitle" x="555" y="69">Boundscope 0.2.0  ·  C11 buffer-demo  ·  Recorded CLI check on macOS arm64  ·  IDs abbreviated</text>
+
+  <g class="flow">
+    <path d="M340 150 H399"/>
+    <path d="M710 150 H769"/>
+    <path d="M925 208 V271"/>
+    <path d="M770 330 H711"/>
+    <path d="M400 330 H341"/>
+    <path d="M185 388 V451"/>
+    <path d="M340 510 H399"/>
+    <path d="M710 510 H769"/>
+    <path d="M925 568 V649"/>
+  </g>
+  <path d="M230 568 L290 649" stroke="#b83d52" stroke-width="1.8"
+        stroke-dasharray="7 5" marker-end="url(#detail)"/>
+
+  <g stroke-width="1.4">
+    <rect class="step" x="30" y="92" width="310" height="116" rx="10"/>
+    <rect class="step" x="400" y="92" width="310" height="116" rx="10"/>
+    <rect class="step" x="770" y="92" width="310" height="116" rx="10"/>
+    <rect class="step" x="770" y="272" width="310" height="116" rx="10"/>
+    <rect class="step" x="400" y="272" width="310" height="116" rx="10"/>
+    <rect class="quiet" x="30" y="272" width="310" height="116" rx="10"/>
+    <rect class="finding" x="30" y="452" width="310" height="116" rx="10"/>
+    <rect class="step" x="400" y="452" width="310" height="116" rx="10"/>
+    <rect class="step" x="770" y="452" width="310" height="116" rx="10"/>
+    <rect class="finding" x="30" y="650" width="525" height="162" rx="10"/>
+    <rect class="quiet" x="605" y="650" width="475" height="162" rx="10"/>
+  </g>
+
+  <text class="label" x="185" y="126">CHECK · CLI or MCP</text>
+  <text x="185" y="154">t + 9 ms · configuration</text>
+  <text x="185" y="181">Load the two registered cases</text>
+  <text class="label" x="555" y="126">TOOLCHAIN</text>
+  <text x="555" y="154">t + 21 ms</text>
+  <text x="555" y="181">Identify Clang and its driver</text>
+  <text class="label" x="925" y="126">TEST DEFINITION</text>
+  <text x="925" y="154">t + 715 ms</text>
+  <text x="925" y="181">Fingerprint tools, cases and limits</text>
+
+  <text class="label" x="925" y="306">SNAPSHOT</text>
+  <text x="925" y="334">t + 721 ms</text>
+  <text x="925" y="361">Save source and test inputs</text>
+  <text class="label" x="555" y="300">CONTROLS AND BUILD</text>
+  <text x="555" y="324">t + 741 ms · ASan and UBSan</text>
+  <text x="555" y="348">All three controls verified</text>
+  <text x="555" y="372">t + 5146 ms · Build the target</text>
+  <text class="label" x="185" y="300">CASE 0 · within-bounds</text>
+  <text x="185" y="324">t + 5267 ms · index 3</text>
+  <text x="185" y="348">Write to the last valid slot</text>
+  <text class="code" x="185" y="372">no_error_observed</text>
+
+  <text class="label" x="185" y="480">CASE 1 · boundary</text>
+  <text x="185" y="504">t + 5796 ms · index 4</text>
+  <text x="185" y="528">ASan reports an invalid write</text>
+  <text class="code" x="185" y="552">sanitizer_error</text>
+  <text class="label" x="555" y="486">VERIFICATION</text>
+  <text x="555" y="514">t + 5964 ms</text>
+  <text x="555" y="541">Recheck snapshots, build and tools</text>
+  <text class="label" x="925" y="480">REPORT SAVED</text>
+  <text x="925" y="504">t + 6213 ms · f9936324</text>
+  <text class="code" x="925" y="528">execution: complete</text>
+  <text class="code" x="925" y="552">outcome: findings_observed</text>
+
+  <text class="label" x="292" y="682">AFFECTED CODE · c/buffer.c:13</text>
+  <text x="292" y="711">heap-buffer-overflow · fingerprint fe52ff4b…</text>
+  <text class="code" x="292" y="741">if (index &lt;= count) values[index] = 42;</text>
+  <text x="292" y="779">The four allocated slots have indices 0 through 3.</text>
+  <text class="label" x="843" y="682">LINKED RETEST · 13a47b1c</text>
+  <text x="843" y="711">After changing the condition to index &lt; count</text>
+  <text x="843" y="741">Same test definition · verified baseline f9936324</text>
+  <text x="843" y="779">Neither input produced a diagnostic.</text>
+</svg>
