@@ -26,7 +26,7 @@ gh attestation verify "$file" --repo "$repo" \
 Expect successful verification for that repository, workflow and tag.
 Stop on any failure. Repeat with the [matching MCP server](install.md#release-downloads),
 installer or bundle before use. The same command with
-`--predicate-type https://spdx.dev/Document` verifies the SBOM attestation
+`--predicate-type https://spdx.dev/Document/v2.3` verifies the SBOM attestation
 for a CLI or server binary.
 
 `SHA256SUMS` checks downloads against a manifest from the same release.
